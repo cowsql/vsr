@@ -58,9 +58,9 @@ enum teardown_owner { TEARDOWN_LINK, TEARDOWN_LISTENER, TEARDOWN_ORPHAN };
 /* Send entry states. */
 enum send_state { SEND_FREE, SEND_INFLIGHT, SEND_NOTIF };
 
-/* Longest chain one prepare step needs: the listener's SOCKET, BIND, LISTEN
- * and ACCEPT (a link teardown is at most SHUTDOWN, CANCEL and CLOSE). */
-#define LINK_CHAIN_MAX 4u
+/* Longest chain one prepare step can emit: the Internet listener's SOCKET,
+ * SETSOCKOPT, BIND, LISTEN and ACCEPT. */
+#define LINK_CHAIN_MAX 5u
 #define LINK_HELLO_BYTES                                                       \
     (VSR_IO_FRAME_HEADER_BYTES + (uint32_t)sizeof(struct vsr_io_wire_hello))
 
@@ -2650,23 +2650,27 @@ static void listener_succeeded(struct vsr_io_listener *listener)
     listener->waiting = 0;
 }
 
-/* The listener chain: SOCKET (DIRECT into a new file slot), BIND and LISTEN,
- * then the first ACCEPT when one may be armed; every record but the last
- * skips its success completion. Without a free file slot the setup waits,
- * as for -ENFILE. */
+/* The listener chain: SOCKET (DIRECT into a new file slot), SETSOCKOPT on
+ * Internet sockets, BIND and LISTEN, then ACCEPT if armable and it fits.
+ * Only the tail completes on success. Without a free file slot the setup
+ * waits, as for -ENFILE. */
 static bool listener_prepare_setup(struct vsr_io *io, uint32_t index,
                                    struct batch *batch, bool accept)
 {
+    static const int reuse_on = 1;
     struct vsr_io_listener *listener = &io->links.listener_table[index];
     const struct vsr_io_address *address = &io->options.listen[index];
-    const struct sockaddr *sockaddr =
-        (const struct sockaddr *)(const void *)&address->sockaddr;
+    sa_family_t family = address->sockaddr.ss_family;
+    bool reuse = family == AF_INET || family == AF_INET6;
+    uint32_t setup = LINK_CHAIN_MAX - 1u - (reuse ? 0u : 1u);
     struct vsr_io_sqe *sqe;
     uint64_t user_data;
 
-    if (!batch_room(batch, accept ? LINK_CHAIN_MAX : LINK_CHAIN_MAX - 1)) {
+    if (!batch_room(batch, setup)) {
         return false;
     }
+    /* Binding must fit even when PROVIDE leaves no room for ACCEPT. */
+    accept = accept && batch_room(batch, setup + 1u);
     if (listener->file_slot == LINK_NONE) {
         listener->file_slot = vsr_io_engine_slot_alloc(io);
         if (listener->file_slot == LINK_NONE) {
@@ -2685,10 +2689,22 @@ static bool listener_prepare_setup(struct vsr_io *io, uint32_t index,
     sqe->opcode = VSR_IO_SQE_SOCKET;
     sqe->flags = VSR_IO_SQE_LINK | VSR_IO_SQE_SKIP_SUCCESS | VSR_IO_SQE_DIRECT;
     sqe->user_data = user_data;
-    sqe->length = sockaddr->sa_family;
+    sqe->length = family;
     sqe->op_flags = SOCK_STREAM;
     sqe->fd2 = (int32_t)listener->file_slot;
     batch->count++;
+    if (reuse) {
+        sqe = batch_next(batch);
+        sqe->opcode = VSR_IO_SQE_SETSOCKOPT;
+        sqe->flags =
+            VSR_IO_SQE_LINK | VSR_IO_SQE_SKIP_SUCCESS | VSR_IO_SQE_FIXED_FILE;
+        sqe->fd = (int32_t)listener->file_slot;
+        sqe->user_data = user_data;
+        sqe->op_flags = ((uint32_t)SOL_SOCKET << 16) | SO_REUSEADDR;
+        sqe->addr = &reuse_on;
+        sqe->length = sizeof(reuse_on);
+        batch->count++;
+    }
     sqe = batch_next(batch);
     sqe->opcode = VSR_IO_SQE_BIND;
     sqe->flags =

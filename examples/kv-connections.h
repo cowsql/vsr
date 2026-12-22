@@ -66,10 +66,6 @@ struct kv_connections {
     struct kv_connection places[KV_CONNECTIONS];
 };
 
-/* Opens a TCP listener that can be rebound after a restart. Returns the
- * descriptor or a negative errno. */
-int kv_listen_tcp(const struct sockaddr_in *address);
-
 /* Listens at the client's address. Returns 0 or a negative errno. */
 int kv_connections_open(struct kv_connections *c, uint8_t owner, uint64_t node,
                         const struct sockaddr_in *address);

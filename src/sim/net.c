@@ -1420,6 +1420,9 @@ static void start_sockopt(struct vsr_sim_node *node, uint32_t op,
     }
     if (level == SOL_SOCKET && name == SO_KEEPALIVE) {
         value = &object->keepalive;
+    } else if (level == SOL_SOCKET && name == SO_REUSEADDR &&
+               object->domain == AF_INET) {
+        value = &object->reuseaddr;
     } else if (get && name == SO_DOMAIN) {
         value = &object->domain;
     } else if (level == IPPROTO_TCP && (name == TCP_NODELAY || rto)) {

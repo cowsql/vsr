@@ -35,9 +35,11 @@ Start with `kv-app.c`, which knows nothing of replication, then read the loop in
 when to wait. At startup it passes the kit's registrar to the engine and
 fills `vsr_io_options.seed` using `getrandom`, retrying interruptions and
 checking that all seed bytes were read before initializing the engine.
-The server opens both the client and peer listeners with `SO_REUSEADDR` so that
-TCP connections in `TIME_WAIT` don't prevent it from restarting. It accepts peers
-on the ring and hands their sockets to the engine for the handshake.
+The server opens only the client listener and passes its own peer address in
+`vsr_io_options.listen`. The engine binds that address and accepts peers on the
+ring. Both listeners set `SO_REUSEADDR` before binding so that connections in
+`TIME_WAIT` don't prevent a restart.
+
 One iteration takes the time and completions, delivers them to
 their owners, and offers COMPLETE and STOP before client requests, even if a
 previous poll left a request untaken. It keeps untaken loans separate from
@@ -83,9 +85,9 @@ and then without one, before stopping the group. It exits 77 where ring setup
 returns `ENOSYS` or `EPERM`.
 
 `make tests/integration/kv_server` builds an opt-in test of the server loop
-with scripted ring and engine events. It checks rebinding the peer address
-while a connection is in `TIME_WAIT` and closing a peer accepted during
-shutdown. No ring is required to run it.
+with scripted ring and engine events. It checks the peer address passed to the
+engine, `SO_REUSEADDR` on the client listener, and closing a client accepted
+during shutdown. No ring is required to run it.
 
 ### Run it by hand
 

@@ -24,8 +24,8 @@ The registration work the planners need at run time is two record kinds:
   (decisions/provided-ring-head).
 
 `vsr_io_prepare` ends its batch with one `PROVIDE` of the slabs the pool
-releases to the ring, and needs a capacity of at least 5: the listener
-chain and that record. `limits.batch` has the same minimum. Listener
+releases to the ring, and needs a capacity of at least 5: a listener
+setup through `LISTEN` and that record (decisions/one-accept-at-a-time). `limits.batch` has the same minimum. Listener
 setup, like all run-time registration, goes out as records
 (decisions/executor-contract-conformance).
 

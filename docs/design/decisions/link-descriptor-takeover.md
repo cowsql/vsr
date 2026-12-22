@@ -10,9 +10,10 @@ file slot.
 - A listener runs plain single-shot `ACCEPT`s, one at a time
   (decisions/one-accept-at-a-time), which yield raw descriptors. The
   listener's own socket is `DIRECT` into an explicit engine slot: one
-  chain per listen address, `SOCKET`, `BIND`, `LISTEN` and the first
+  chain per listen address, `SOCKET`, `SETSOCKOPT` on Internet sockets
+  (decisions/listener-address-reuse), `BIND`, `LISTEN` and the first
   `ACCEPT`, LINKed with `SKIP_SUCCESS` on all but the last; it ends at
-  `LISTEN` when no link entry is free.
+  `LISTEN` when the `ACCEPT` cannot be armed in that setup.
 - `vsr_io_adopt` brings a raw descriptor.
 
 The takeover is a `FILES_UPDATE` record installing the raw descriptor into

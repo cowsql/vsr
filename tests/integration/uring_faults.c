@@ -9,9 +9,11 @@
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /*
  * A replicated group over real rings: three engines in this thread, each
@@ -36,6 +38,9 @@
  * full; a replicated backup whose record writes fail for a while, then its
  * crash and RECOVER, catching up through the group (the scenario that found the
  * comparison LOAD order bug of tests/regression/compare_load_order).
+ * Separate cases drive bare engines over loopback TCP to check listener
+ * restart through TIME_WAIT and exclusion of a second live listener
+ * (decisions/listener-address-reuse).
  *
  * IOW_TEST=name runs one test; IOW_SEED=n changes the wrapper's seed.
  */
@@ -440,6 +445,214 @@ static void test_stop_held(void)
     iow_close();
 }
 
+/* -------------------------------------------------------------------------
+ * Loopback TCP listeners
+ * ---------------------------------------------------------------------- */
+
+/* The dial timeout and capped dial backoff from io/link.md, plus time
+ * for one loopback CONNECT/HELLO exchange and the real-ring driver. No
+ * listener retry allowance. */
+#define TCP_DIAL_NS (200 * IOW_MS)
+#define TCP_BACKOFF_NS (10 * IOW_MS)
+#define TCP_MARGIN_NS (100 * IOW_MS)
+#define TCP_LINK_BOUND_NS (TCP_DIAL_NS + (TCP_BACKOFF_NS << 4) + TCP_MARGIN_NS)
+
+/* Reserve an ephemeral address until the engines are ready to drive. */
+static int tcp_reserve(struct vsr_io_address *out)
+{
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(addr);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    CHECK(fd >= 0);
+    CHECK(bind(fd, (const struct sockaddr *)&addr, len) == 0);
+    CHECK(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
+    CHECK(len == sizeof(addr) && addr.sin_port != 0);
+    *out = (struct vsr_io_address){.length = sizeof(addr)};
+    memcpy(&out->sockaddr, &addr, len);
+    return fd;
+}
+
+static struct iow_node *tcp_open(uint32_t index, bool listen)
+{
+    struct vsr_io_options options = iow_engine_options(&iow.node[index]);
+
+    options.listen_count = listen ? 1u : 0u;
+    options.dial_timeout_ns = TCP_DIAL_NS;
+    options.connect_backoff_ns = TCP_BACKOFF_NS;
+    return iow_node_open_with(index, &options);
+}
+
+static struct vsr_io_node_status tcp_status(uint32_t endpoint)
+{
+    struct vsr_io_node_status status;
+
+    CHECK(endpoint < 2);
+    CHECK(vsr_io_node_status(iow.node[endpoint].io, 2u - endpoint, &status) ==
+          VSR_OK);
+    return status;
+}
+
+/* Positive errno, if any, from the listener. Never a fatal failure. */
+static int32_t tcp_waiting(const struct iow_node *node)
+{
+    struct vsr_io_stats stats;
+
+    vsr_io_get_stats(node->io, &stats);
+    CHECK(stats.failure == 0);
+    return stats.waiting;
+}
+
+static bool tcp_linked(void *ctx)
+{
+    uint64_t *linked = ctx;
+    int32_t waiting = tcp_waiting(&iow.node[0]);
+    bool both = true;
+
+    if (waiting != 0) {
+        fprintf(stderr, "  listener waiting: %d (%s)\n", waiting,
+                strerror(waiting));
+    }
+    CHECK(waiting == 0);
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct vsr_io_node_status status = tcp_status(i);
+
+        if (status.state == VSR_IO_NODE_LINKED) {
+            CHECK(status.links == 1);
+            if (linked[i] == 0) {
+                linked[i] = iow_now();
+            }
+        } else {
+            both = false;
+        }
+    }
+    return both;
+}
+
+static void tcp_dial(struct iow_node *peer)
+{
+    /* The listener has no demand for the peer, and the peer has no
+     * listener. The link can only be inbound at node 1. */
+    pure_executor_arm(&peer->pure);
+    CHECK(vsr_io_authorize(peer->io, iow_cluster(1), 1, 1) == VSR_OK);
+    pure_executor_disarm(&peer->pure);
+}
+
+static bool tcp_peer_eof(void *ctx)
+{
+    struct vsr_io_node_status status = tcp_status(1);
+
+    (void)ctx;
+    /* The established peer reports EPIPE on a zero-byte RECV. */
+    return status.state == VSR_IO_NODE_UNLINKED && status.last_error == -EPIPE;
+}
+
+/* Observe, don't fault: even a shortage with no waiting errno must not
+ * cause the replacement listener to submit another setup chain. */
+static bool count_binds(void *ctx, const struct vsr_io_sqe *sqe)
+{
+    uint32_t *binds = ctx;
+
+    if (sqe->opcode == VSR_IO_SQE_BIND) {
+        (*binds)++;
+    }
+    return false;
+}
+
+static void test_tcp_listener_restart(void)
+{
+    struct iow_node *listener, *peer;
+    uint64_t linked[2] = {0};
+    uint64_t start;
+    uint32_t binds = 0;
+    int fd;
+
+    if (!world(2)) {
+        exit(77);
+    }
+    fd = tcp_reserve(&iow.node[0].address);
+    listener = tcp_open(0, true);
+    peer = tcp_open(1, false);
+    CHECK(close(fd) == 0);
+    tcp_dial(peer);
+    CHECK(iow_run_until(tcp_linked, linked, TCP_LINK_BOUND_NS));
+
+    /* Active close from the listening port. Let the peer consume the FIN
+     * before closing its engine too, so both sockets and rings are gone
+     * and the peer cannot keep the old connection in CLOSE_WAIT. */
+    iow_close_io(listener);
+    CHECK(iow_run_until(tcp_peer_eof, NULL, TCP_LINK_BOUND_NS));
+    iow_close_node(listener);
+    iow_close_node(peer);
+
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0);
+    CHECK(bind(fd, (const struct sockaddr *)&iow.node[0].address.sockaddr,
+               (socklen_t)iow.node[0].address.length) == -1);
+    CHECK(errno == EADDRINUSE);
+    CHECK(close(fd) == 0);
+
+    listener = tcp_open(0, true);
+    peer = tcp_open(1, false);
+    iow_rule(listener, count_binds, &binds, IOW_FAIL, 0, 1);
+    memset(linked, 0, sizeof(linked));
+    start = iow_now();
+    tcp_dial(peer);
+    iow_iterate(listener);
+    CHECK(binds == 1); /* Even the first prepare must try to bind. */
+    CHECK(iow_run_until(tcp_linked, linked, TCP_LINK_BOUND_NS));
+    CHECK(binds == 1); /* No retry while establishing the link. */
+    printf("  relink: listener %" PRIu64 " us, dialer %" PRIu64
+           " us (bound %" PRIu64 " us)\n",
+           (linked[0] - start) / 1000, (linked[1] - start) / 1000,
+           TCP_LINK_BOUND_NS / 1000);
+    CHECK(linked[0] - start <= TCP_LINK_BOUND_NS);
+    CHECK(linked[1] - start <= TCP_LINK_BOUND_NS);
+    iow_close_node(listener);
+    iow_close_node(peer);
+    iow_close();
+}
+
+static bool tcp_listener_conflict(void *ctx)
+{
+    const struct iow_node *contender = ctx;
+    int32_t waiting = tcp_waiting(contender);
+
+    CHECK(waiting == 0 || waiting == EADDRINUSE);
+    return waiting == EADDRINUSE;
+}
+
+static void test_tcp_listener_exclusion(void)
+{
+    struct iow_node *first, *peer, *second;
+    uint64_t linked[2] = {0};
+    int fd;
+
+    if (!world(3)) {
+        exit(77);
+    }
+    fd = tcp_reserve(&iow.node[0].address);
+    iow.node[2].address = iow.node[0].address;
+    first = tcp_open(0, true);
+    peer = tcp_open(1, false);
+    CHECK(close(fd) == 0);
+    tcp_dial(peer);
+    CHECK(iow_run_until(tcp_linked, linked, TCP_LINK_BOUND_NS));
+
+    /* The first engine has accepted a link and stays live while a second
+     * tries the same SO_REUSEADDR setup on exactly the same address. */
+    second = tcp_open(2, true);
+    CHECK(iow_run_until(tcp_listener_conflict, second, TCP_LINK_BOUND_NS));
+    CHECK(tcp_linked(linked));
+    printf("  competing listener waiting: %d (%s), failure: 0\n", EADDRINUSE,
+           strerror(EADDRINUSE));
+    iow_close_node(second);
+    iow_close_node(first);
+    iow_close_node(peer);
+    iow_close();
+}
+
 int main(int argc, char **argv)
 {
     const char *only = getenv("IOW_TEST");
@@ -463,6 +676,8 @@ int main(int argc, char **argv)
     RUN(test_registrations);
     RUN(test_creation_error);
     RUN(test_stop_held);
+    RUN(test_tcp_listener_restart);
+    RUN(test_tcp_listener_exclusion);
 #undef RUN
     return 0;
 }
