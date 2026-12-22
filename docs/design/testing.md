@@ -292,7 +292,7 @@ part of it (decisions/examples-outside-make-check).
 | libFuzzer | The validator, the checked arithmetic, the decoders, recovery and the scheduler take arbitrary input without a crash, and agree with their oracles | Anything in `make check` or CI: `make fuzz` runs by hand |
 | Benchmark | Nothing: it measures | Any performance bound (open/test-core-measurement) |
 | Walkthroughs | The documented walkthroughs run as narrated | Coverage beyond them |
-| Jepsen | The loopback script checks restarts with a retained or lost log. In a Jepsen run the checker accepts, the history of real `vsr-client.h` clients passes Elle's strict serializability check, the group answers after the tested faults, and the servers exit cleanly | Recovery after individual cuts during the timed phase; recovery of every replica in a Jepsen run; snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
+| Jepsen | The loopback script checks restarts with a retained or lost log. In a Jepsen run the checker accepts, the history of real `vsr-client.h` clients passes Elle's strict serializability check, the group answers after the tested faults, and the servers exit cleanly | Recovery after individual cuts during the timed phase; recovery of every replica in a run without kills; simultaneous restarts or disk faults other than single-replica log loss; snapshots, membership changes or read barriers; the schedules of another run, since none can be replayed; a real network between machines |
 
 ### Validation obligations
 
@@ -470,11 +470,12 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
 - Tests over real rings do not replay: their faults come from a seed, the
   kernel's timing does not. Jepsen seeds its generator, but the live run
   records no seed that could replay its process and network timings.
-- The Jepsen faults are partitions and pauses only. Two of three members can
-  answer, so the recovery check cannot establish that the third is reachable or
-  running. Only the loopback script checks restarts. The service has no
-  snapshots, membership changes or read barriers. Library-only pull requests
-  run the no-fault Jepsen test and loopback script, not the Jepsen fault plan.
+- Two of three members can answer, so the client recovery check cannot
+  establish that the third is reachable or running. The kill fault exercises
+  only single-replica loss in `VSR_REPLICATED`, and polls process status to
+  observe rejoining. The service has no snapshots, membership changes or read
+  barriers. Library-only pull requests run the no-fault Jepsen test and
+  loopback script, not the Jepsen fault plan.
 - Some conformance rows skip on the ring (open/test-ring-conformance-skips),
   and NAPI is never polled on a device (open/test-uring-napi-device).
 - The step loop's skip after a blocked MESSAGE is never reached

@@ -2,7 +2,7 @@
   "Jepsen over the key-value service of examples/kv: three `kv serve` processes
   on the nodes of tests/jepsen/cluster, ten `kv client` processes, transactions
   that append to lists and read them, and a check that the history is strictly
-  serializable. Optionally tests partitions, pauses, and recovery after them.
+  serializable. Optionally tests partitions, pauses, kills, and recovery.
   README.md says how to run it."
   (:require [clojure.java.io :as io]
             [clojure.set :as set]
@@ -19,6 +19,7 @@
             [vsr.kv [checker :as checker]
                     [client :as client]
                     [db :as db]
+                    [kill :as kill]
                     [nodes :as nodes]])
   (:gen-class))
 
@@ -70,7 +71,8 @@
         packages (cond-> []
                    (faults :partition) (conj (update (combined/partition-package options)
                                                       :nemesis with-bridge))
-                   (faults :pause)     (conj (combined/db-package options)))
+                   (faults :pause)     (conj (combined/db-package options))
+                   (faults :kill)      (conj (kill/package (:crashes db) interval)))
         {:keys [nemesis] :as package} (combined/compose-packages packages)
         fs (remove #{:start :kill} (nemesis/fs nemesis))
         final-fs (into {} (map checker/final-repairs) faults)
@@ -131,12 +133,12 @@
     :default 1000
     :parse-fn parse-long
     :validate [(fnil nat-int? -1) "Must be an integer, 0 or more"]]
-   [nil "--nemesis FAULTS" "Comma-separated fault names: partition,pause (default: no faults)"
+   [nil "--nemesis FAULTS" "Comma-separated fault names: partition,pause,kill (default: no faults)"
     :id :faults
     :default #{}
     :parse-fn #(into #{} (map keyword) (str/split % #"," -1))
-    :validate [#(and (seq %) (every? #{:partition :pause} %)) "Use partition, pause, or both"]]
-   [nil "--nemesis-interval N" "Seconds between nemesis operations, on average per fault package"
+    :validate [#(and (seq %) (every? #{:partition :pause :kill} %)) "Use partition, pause, and/or kill"]]
+   [nil "--nemesis-interval N" "Seconds between kill cycles, or mean seconds between partition or pause operations"
     :default 10
     :parse-fn parse-long
     :validate [(fnil pos? 0) "Must be a positive integer"]]

@@ -10,6 +10,7 @@
                     [client :as jclient]
                     [control :as control]
                     [core :as jepsen]
+                    [generator :as gen]
                     [history :as h]
                     [random :as random]
                     [store :as store]
@@ -18,6 +19,9 @@
             [jepsen.net.proto :as net]
             [vsr.kv :as kv]
             [vsr.kv [client :as client]
+                    [db :as db]
+                    [kill :as kill]
+                    [kill-test :as crash]
                     [nodes :as nodes]])
   (:import (java.io File)
            (java.nio.file Files)
@@ -113,8 +117,8 @@
   [options history files]
   (with-store
     (fn []
-      (let [options (merge {:kv "kv", :rate 1, :time-limit 1
-                            :min-ok (count good-history)}
+      (let [options (merge {:kv "kv", :rate 1, :time-limit 1, :nemesis-interval 10
+                            :recovery 10, :min-ok (count good-history)}
                            options)
             test    (assoc (kv/kv-test options) :start-time "now")]
         (write-files! test files)
@@ -371,9 +375,111 @@
            (select-keys options [:faults :nemesis-interval :settle
                                  :recovery :min-recovery-ok]))))
   (is (empty? (:faults (:options (parse-cli)))))
-  (doseq [fault [:partition :pause]]
+  (doseq [fault [:partition :pause :kill]]
     (let [{:keys [options errors]} (parse-cli "--nemesis" (name fault))]
       (is (empty? errors))
       (is (= #{fault} (:faults options)))))
-  (doseq [faults ["kill" "pause,packet" "partition," ""]]
+  (is (= #{:partition :pause :kill}
+         (get-in (parse-cli "--nemesis" "pause,kill,partition") [:options :faults])))
+  (doseq [faults ["reboot" "pause,packet" "partition," ""]]
     (is (seq (:errors (parse-cli "--nemesis" faults))) faults)))
+
+(deftest final-recovery-needs-completed-start-and-only-accepts-a-repaired-down-node
+  (let [faults #{:partition :pause :kill}
+        resume-down (assoc resumed "n1" :down)
+        start {:result :all-started, :starts [{:node "n1", :id 1, :kind :kept}]}
+        repairs [(nemesis 16 :final-stop-partition nil)
+                 (nemesis 18 :final-stop-partition :network-healed)
+                 (nemesis 19 :final-resume :all)
+                 (nemesis 21 :final-resume resume-down)
+                 (nemesis 22 :final-start nil)
+                 (nemesis 23 :final-start start)]
+        clients [(txn 23 :invoke 0 read-one) (txn 24 :fail 0 read-one)
+                 (txn 25 :invoke 1 read-one) (txn 26 :ok 1 read-result)]
+        recovery (fn [faults repairs]
+                   (-> (check-history {:faults faults, :settle 2, :min-recovery-ok 1}
+                                      (timed-history (concat repairs clients)) good-servers)
+                       :recovery))]
+    (is (= {:valid? true, :cutoff 25000000000, :ok 1}
+           (select-keys (recovery faults repairs) [:valid? :cutoff :ok])))
+    (doseq [[broken missing]
+            [[(pop repairs) :final-start]
+             [(assoc-in repairs [5 :f] :restart-one) :final-start]
+             [(assoc-in repairs [5 :error] "failed to start") :final-start]
+             [(assoc-in repairs [5 :value :starts] []) :final-resume]
+             [(assoc-in repairs [5 :value :starts 0 :node] "n2") :final-resume]
+             [(assoc-in repairs [5 :value :starts 0 :id] nil) :final-start]]]
+      (let [result (recovery faults broken)]
+        (is (false? (:valid? result)))
+        (is (contains? (:missing-cleanup result) missing))))
+    (is (= #{:final-resume}
+           (:missing-cleanup (recovery #{:partition :pause} (subvec repairs 0 4)))))))
+
+(deftest actual-package-heals-resumes-and-starts-before-load
+  (with-store
+    (fn []
+      (let [binary (io/file store/base-dir "kv-fixture")
+            signals (atom [])
+            network (atom [])]
+        (spit binary crash/script)
+        (.setExecutable binary true)
+        (with-redefs [nodes/enter (constantly [])
+                      nodes/net (reify net/Net
+                                  (heal! [_ _] (swap! network conj :heal))
+                                  net/PartitionAll
+                                  (drop-all! [_ _ grudge] (swap! network conj grudge)))
+                      control/exec (fn [& args] (swap! signals conj args))
+                      client/client list-client
+                      store/update-current-symlink! (fn [_])
+                      util/log-op (fn [_])]
+          (let [test (-> (kv/kv-test {:kv (.getPath binary), :faults #{:partition :pause :kill}
+                                     :time-limit 0.6, :nemesis-interval 10, :rate 50
+                                     :settle 0, :recovery 0.7, :min-ok 1, :min-recovery-ok 1})
+                         (update :generator
+                                 #(gen/on-update
+                                    (fn [g test ctx op]
+                                      ; The stand-in process reports NORMAL only
+                                      ; after Jepsen records final-start done.
+                                      (when (and (= :final-start (:f op))
+                                                 (= :all-started (get-in op [:value :result])))
+                                        (spit (store/path! test "n1" "report-normal") ""))
+                                      ; on-update handles updates instead of
+                                      ; forwarding them to the load generator.
+                                      (update g :gen gen/update test ctx op))
+                                    %))
+                         jepsen/prepare-test)
+                test (assoc test :sessions (zipmap (:nodes test) (repeat (:remote test))))
+                control (:crashes (:db test))]
+            (try
+              (doseq [node nodes/names]
+                (spit (store/path! test node "auto-normal") "")
+                (kill/found! control test node))
+              (store/with-handle [test test]
+                (let [test (store/save-0! test)
+                      run (random/with-seed 493
+                            (util/with-relative-time (jepsen/run-case! test)))
+                      ops (:history run)
+                      finals (filter (comp #{:final-stop-partition :final-resume :final-start} :f) ops)
+                      [kill-invoke killed] (filter #(= :kill-one (:f %)) ops)
+                      [heal resume start :as done] (map second (partition 2 finals))
+                      revived (last (db/starts test "n1"))]
+                  (is (nil? (:value kill-invoke)))
+                  (is (= :killed (get-in killed [:value :result])))
+                  (is (<= (:time kill-invoke) (get-in killed [:value :at]) (:time killed)))
+                  (is (empty? (filter #(= :restart-one (:f %)) ops)))
+                  (is (= [:final-stop-partition :final-resume :final-start] (mapv :f done)))
+                  (is (= :network-healed (:value heal)))
+                  (is (= (assoc resumed "n1" :down) (:value resume)))
+                  (is (= {:result :all-started, :starts [{:node "n1", :id 1, :kind :kept}]}
+                         (:value start)))
+                  (is (<= (:time (nth finals 4)) (:started revived) (:time start)))
+                  (is (< (:time start) (get-in revived [:normal :time]) (:time (last (h/client-ops ops)))))
+                  (is (= 7 (get-in revived [:normal :committed])))
+                  (is (not-any? #(< (:index (first finals)) (:index %) (:index start)) (h/client-ops ops)))
+                  (is (= :heal (last @network)))
+                  (is (some #(= [:kill "-CONT"] (take 2 %)) @signals))
+                  (let [results (check-run run ops)]
+                    (is (true? (get-in results [:elle :valid?])))
+                    (is (true? (get-in results [:recovery :valid?]))))))
+              (finally
+                (doseq [node nodes/names] (kill/stop! control test node))))))))))
