@@ -23,6 +23,19 @@
 (defn client-address [node]
   (str (addresses node) ":" client-port))
 
+(defn replica-id [node]
+  (inc (.indexOf ^java.util.List names node)))
+
+(defn server-command
+  "The same server argv for both launchers. The test map fixes the mode."
+  [test node command data]
+  (into [(:kv test) command]
+        (concat (case (:durability test :replicated)
+                  :replicated []
+                  :durable ["--durable"])
+                [(replica-id node) data (client-address node)]
+                (map peer-address names))))
+
 (defn enter
   "The words of a command that runs another one on a node."
   [node]

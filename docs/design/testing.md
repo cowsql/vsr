@@ -252,12 +252,12 @@ part of it (decisions/examples-outside-make-check).
   every transaction must succeed.
 - Faults cut peer traffic, pause servers or SIGKILL processes. In replicated
   mode both peers must be live and founding or observed NORMAL at the signal.
-  In durable mode one, two or all three may die: a stopped process keeps its
-  disk. Only empty a disk when both peers have intact state and have reached
-  NORMAL on their current starts. A full-group kill precedes every replacement;
-  all three keep their disks and return in shuffled order at staggered times.
-  Otherwise kept and empty restarts alternate. Each attempt keeps its log and
-  exit; the minimum down time and ring memory-lock retry apply in both modes.
+  Durable kills can take one, two or all three members without losing disks.
+  A durable wipe needs both peers live and observed NORMAL on their current
+  starts. After a whole-group kill, all three return kept in shuffled order at
+  staggered times. Otherwise kept and empty alternate; a blocked durable wipe
+  falls back to kept without spending the empty turn. Each attempt keeps its
+  log and exit; both modes enforce minimum down time and allow memlock retries.
 - Elle checks the whole history. `:kills` joins signal and launch claims to
   attempts, rejects set-aside logs and checks the mode's safety gate. Empty
   restarts report recovering before NORMAL; a kept durable start after NORMAL
