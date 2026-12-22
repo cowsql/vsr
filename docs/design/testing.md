@@ -258,12 +258,11 @@ part of it (decisions/examples-outside-make-check).
   on a recovering member. The harness waits for exit and at least a second
   down, alternates kept and empty disks, and retries only a transient ring
   memory-lock refusal. Each launch keeps its exit status and log.
-- Operations may fail or have unknown outcomes; Elle still checks the whole
-  history. Kill histories also check that the other two members were eligible
-  at each signal, that no log was set aside, and that each restarted process
-  not killed again reported NORMAL before load ended. A kill-only run must
-  kill every member and restart both with and without a log. The group
-  answering is not evidence that the third member rejoined.
+- Elle checks the whole history, including failures and unknown outcomes.
+  `:kills` checks both peers at signal time and rejects set-aside logs. A
+  kill-only run must kill every member and restart on kept and empty disks.
+  `:rejoined` needs observed NORMAL before the last client event for each
+  restart not killed again; two replicas answering does not prove a return.
 - After the timed phase drains, the final generator heals cuts, resumes
   servers and brings back any killed process, for the faults enabled. The checker
   requires each final repair's successful completion, not a timed repair or
@@ -272,10 +271,10 @@ part of it (decisions/examples-outside-make-check).
   prevents an idle group from passing. Written histories and fixtures using
   the Jepsen interpreter with stand-in clients and node effects pin these
   checks independently of the live group. The [Jepsen guide](../../tests/jepsen/README.md)
-  lists the history markers. Each kill report relates the signal, start
-  and observed NORMAL (with committed count) on the history clock: time to
-  recover by disk treatment, and gap in successes by role at the kill.
-  Overlapping faults can contribute to the same gap.
+  lists the markers. Kill events tie the signal to the next successful launch
+  and its observed NORMAL and committed count, leaving unknown endpoints open.
+  These events give recovery times by disk and bound the search for gaps in
+  successful client operations; overlapping faults can contribute to a gap.
 
 ### What each layer proves
 

@@ -10,6 +10,7 @@
                     [client :as jclient]
                     [control :as control]
                     [core :as jepsen]
+                    [db :as jdb]
                     [generator :as gen]
                     [history :as h]
                     [random :as random]
@@ -20,7 +21,6 @@
             [vsr.kv :as kv]
             [vsr.kv [client :as client]
                     [db :as db]
-                    [kill :as kill]
                     [kill-test :as crash]
                     [nodes :as nodes]])
   (:import (java.io File)
@@ -130,7 +130,7 @@
 (defn- refused-by
   "The parts of the check that don't find the run valid."
   [results]
-  (set (for [part [:elle :outcomes :servers :recovery]
+  (set (for [part [:elle :outcomes :servers :recovery :rejoined :kills]
              :when (and (contains? results part)
                         (not (true? (:valid? (part results)))))]
          part)))
@@ -415,7 +415,234 @@
     (is (= #{:final-resume}
            (:missing-cleanup (recovery #{:partition :pause} (subvec repairs 0 4)))))))
 
-(deftest actual-package-heals-resumes-and-starts-before-load
+(defn- ns-at [seconds] (* seconds 1000000000))
+
+(defn- observed [seconds committed]
+  {:time (ns-at seconds), :committed committed})
+
+(defn- killed [node id seconds role]
+  {:result :killed, :node node, :id id, :at (ns-at seconds), :role role})
+
+(defn- started [node id kind]
+  {:result :started, :node node, :id id, :kind kind})
+
+(defn- fault [begin end f value]
+  [(nemesis begin f nil) (nemesis end f value)])
+
+(def ^:private kill-answers
+  (into {}
+        (map (fn [value] [((juxt :node :id) value) value]))
+        [(killed "n1" 0 15 :primary) (killed "n1" 2 21 :unknown)
+         (killed "n2" 0 26 :backup) (killed "n3" 0 31 :backup)]))
+
+(def ^:private launch-diagnostic
+  "kv 1: failed: the engine's payload pool: no more memory can be locked. RLIMIT_MEMLOCK (ulimit -l) is 8192 KiB, for all processes of this user together")
+
+(def ^:private kill-ledgers
+  {"n1" [{:kind :new, :end :kill, :status 137, :at (ns-at 15)}
+         {:kind :kept, :end :memlock-retry, :status 1, :started (ns-at 17)
+          :launched? false, :diagnostic launch-diagnostic, :text launch-diagnostic}
+         {:kind :kept, :end :kill, :status 137, :started (ns-at 18), :at (ns-at 21)}
+         {:kind :empty, :end :term, :status 0, :started (ns-at 23), :normal (observed 24 61)}]
+   "n2" [{:kind :new, :end :kill, :status 137, :at (ns-at 26)}
+         {:kind :kept, :end :term, :status 0, :started (ns-at 28), :normal (observed 29 78)}]
+   "n3" [{:kind :new, :end :kill, :status 137, :at (ns-at 31)}
+         {:kind :empty, :end :term, :status 0, :started (ns-at 34), :normal (observed 35 89)}]})
+
+(def ^:private kill-ops
+  (vec (concat
+         (fault 13 14 :restart-one {:result :noop, :reason :none-down})
+         (fault 14 16 :kill-one (kill-answers ["n1" 0]))
+         (fault 16 19 :restart-one (started "n1" 2 :kept))
+         (fault 19 20 :kill-one {:result :refused, :node "n2", :reason :peers-ineligible})
+         (fault 20 22 :kill-one (kill-answers ["n1" 2]))
+         (fault 22 24 :restart-one (started "n1" 3 :empty))
+         (fault 25 27 :kill-one (kill-answers ["n2" 0]))
+         (fault 27 29 :restart-one (started "n2" 1 :kept))
+         (fault 30 32 :kill-one (kill-answers ["n3" 0])))))
+
+(def ^:private final-return
+  {:result :all-started, :starts [{:node "n3", :id 1, :kind :empty}]})
+
+(defn- ledger-files [ledgers]
+  (into {}
+        (for [[node attempts] ledgers
+              [id {:keys [status text] :as attempt}] (map-indexed vector attempts)
+              :when attempt
+              [file contents] (cond-> {"attempt.edn" (pr-str (merge {:id id, :aside [], :launched? true}
+                                                                    (dissoc attempt :status :text)))}
+                                (not= ::missing text) (assoc "server.log" (or text ""))
+                                (some? status) (assoc "server.exit" (str status "\n")))]
+          [(str node "/attempts/" id "/" file) contents])))
+
+(defn- check-kill-run [faults ops final ledgers]
+  (let [repairs (cond-> []
+                  (faults :partition) (into [(nemesis 32 :final-stop-partition nil)
+                                             (nemesis 33 :final-stop-partition :network-healed)]))]
+    (check-history {:faults faults, :settle 1, :min-recovery-ok 1}
+                   (timed-history (concat ops repairs final
+                                          [(txn 38 :invoke 0 read-one)
+                                           (txn 39 :ok 0 read-result)]))
+                   (ledger-files ledgers))))
+
+(def ^:private final-ops (fault 33 35 :final-start final-return))
+
+(defn- check-kills [ledgers]
+  (check-kill-run #{:kill} kill-ops final-ops ledgers))
+
+(deftest kills-distinguish-quorum-service-from-replica-return
+  (let [results (check-kills kill-ledgers)
+        episode (fn [key kind seconds normal]
+                  (assoc (dissoc (kill-answers key) :result)
+                         :kind kind, :started (ns-at seconds), :normal normal))]
+    (is (true? (:valid? results)) (pr-str results))
+    (is (= #{} (refused-by results)))
+    (is (= #{} (set (keys (select-keys (check good-history good-servers)
+                                     [:kills :rejoined])))))
+    (is (= [(episode ["n1" 0] :kept 18 nil)
+            (episode ["n1" 2] :empty 23 (observed 24 61))
+            (episode ["n2" 0] :kept 28 (observed 29 78))
+            (episode ["n3" 0] :empty 34 (observed 35 89))]
+           (get-in results [:kills :events])))
+    (is (= (ns-at 39) (get-in results [:rejoined :load-end])))
+    (is (= {:valid? true, :cutoff (ns-at 36), :ok 1}
+           (select-keys (:recovery results) [:valid? :cutoff :ok])))))
+
+(deftest kill-process-evidence-is-mandatory
+  (doseq [[defect ledgers verdict]
+          [["unsolicited exit 0" (assoc-in kill-ledgers ["n3" 1 :end] :unexpected) :servers]
+           ["unsolicited exit 137" (update-in kill-ledgers ["n3" 1] assoc :end :unexpected :status 137) :servers]
+           ["a kill completion cannot excuse exit 0" (assoc-in kill-ledgers ["n1" 0 :status] 0) :servers]
+           ["missing wait status" (update-in kill-ledgers ["n1" 0] dissoc :status) :servers]
+           ["missing old log" (assoc-in kill-ledgers ["n1" 0 :text] ::missing) :servers]
+           ["sanitizer report in an older start" (assoc-in kill-ledgers ["n1" 0 :text] "ERROR: AddressSanitizer: bad fixture\n") :servers]
+           ["retry label without specific registration failure" (assoc-in kill-ledgers ["n1" 1 :text] "ENOMEM") :servers]
+           ["retry assigned to an exit with the wrong status" (assoc-in kill-ledgers ["n1" 1 :status] 2) :servers]
+           ["missing node ledger" (dissoc kill-ledgers "n2") :servers]
+           ["failed retry left as final attempt" (update kill-ledgers "n1" subvec 0 2) :servers]
+           ["no NORMAL before the end of load" (update-in kill-ledgers ["n3" 1] dissoc :normal) :rejoined]
+           ["NORMAL first seen at load end" (assoc-in kill-ledgers ["n3" 1 :normal] (observed 39 89)) :rejoined]
+           ["NORMAL first seen after load end" (assoc-in kill-ledgers ["n3" 1 :normal] (observed 40 89)) :rejoined]
+           ["set-aside log in an older attempt" (assoc-in kill-ledgers ["n1" 2 :aside] ["log.0123456789abcdef"]) :kills]
+           ["missing set-aside observation" (assoc-in kill-ledgers ["n1" 2 :aside] nil) :kills]]]
+    (testing defect
+      (let [results (check-kills ledgers)]
+        (is (false? (:valid? results)) (pr-str results))
+        (is (false? (get-in results [verdict :valid?])) (pr-str results))
+        (is (true? (get-in results [:elle :valid?])))
+        (is (true? (get-in results [:recovery :valid?])))))))
+
+(deftest kill-budget-uses-signal-time-not-eventual-recovery-or-the-gate
+  (let [ledgers (assoc-in kill-ledgers ["n1" 3 :normal] (observed 27 61))
+        ops (mapv #(if (= (kill-answers ["n2" 0]) (:value %))
+                     (assoc-in % [:value :allowed?] true) %)
+                  kill-ops)
+        results (check-kill-run #{:kill} ops final-ops ledgers)]
+    (is (= #{:kills} (refused-by results)) (pr-str results))
+    (is (= [{:node "n2", :id 0, :at (ns-at 26), :peers ["n1"]}]
+           (get-in results [:kills :ineligible])))
+    (is (= (observed 27 61) (get-in results [:kills :events 1 :normal]))))
+  (testing "a down member does not qualify before its next launch"
+    (let [ops (vec (concat (subvec kill-ops 0 10)
+                           (fault 22 22 :kill-one (killed "n2" 0 22 :backup))
+                           (subvec kill-ops 10 12) (subvec kill-ops 14)))
+          ledgers (assoc-in kill-ledgers ["n2" 0 :at] (ns-at 22))
+          results (check-kill-run #{:kill} ops final-ops ledgers)]
+      (is (= #{:kills} (refused-by results)) (pr-str results))
+      (is (= [{:node "n2", :id 0, :at (ns-at 22), :peers ["n1"]}]
+             (get-in results [:kills :ineligible]))))))
+
+(deftest incomplete-kill-evidence-is-not-a-return
+  (testing "a signal in the ledger without its completion"
+    (let [ops (filterv #(not= (kill-answers ["n1" 0]) (:value %)) kill-ops)
+          results (check-kill-run #{:kill} ops final-ops kill-ledgers)
+          event (first (get-in results [:kills :events]))]
+      (is (false? (get-in results [:kills :valid?])))
+      (is (= {:node "n1", :id 0, :at (ns-at 15), :role :unknown}
+             (select-keys event [:node :id :at :role])))))
+  (testing "a retry must be part of the same restart operation"
+    (let [result (check-kills (assoc-in kill-ledgers ["n1" 1 :started] 15500000000))]
+      (is (false? (get-in result [:kills :valid?])))
+      (is (= #{["n1" 2]} (get-in result [:kills :unmatched-starts])))))
+  (testing "a missing retry generation leaves a gap even if the successful retry is recorded"
+    (let [results (check-kills (assoc-in kill-ledgers ["n1" 1] nil))]
+      (is (false? (get-in results [:kills :valid?])))
+      (is (nil? (get-in results [:kills :events 0 :started])))))
+  (testing "a conflicting claim is not a second delivered kill"
+    (let [ops (mapv #(if (= (kill-answers ["n2" 0]) (:value %))
+                       (assoc-in % [:value :id] 9) %) kill-ops)
+          result (:kills (check-kill-run #{:kill} ops final-ops kill-ledgers))]
+      (is (= #{["n2" 0] ["n2" 9]} (:unmatched-kills result)))
+      (is (= [0] (mapv :id (filter #(= "n2" (:node %)) (:events result)))))
+      (is (false? (:valid? result)))))
+  (testing "a later generation cannot supply a missing restart or NORMAL"
+    (let [ledgers (assoc-in kill-ledgers ["n1" 2] nil)
+          results (check-kills ledgers)
+          event (first (get-in results [:kills :events]))]
+      (is (false? (get-in results [:kills :valid?])))
+      (is (= (ns-at 15) (:at event)))
+      (is (nil? (:started event)))
+      (is (nil? (:normal event)))))
+  (testing "a kill result must have its own attributable SIGKILL exit"
+    (let [ledgers (update-in kill-ledgers ["n1" 0] dissoc :at :end)
+          results (check-kills ledgers)]
+      (is (false? (get-in results [:servers :valid?])))
+      (is (false? (get-in results [:kills :valid?])))
+      (is (= (ns-at 15) (get-in results [:kills :events 0 :at]))))))
+
+(deftest standalone-kills-need-all-targets-and-both-disk-treatments
+  (doseq [[defect ops final ledgers missing]
+          [["refused target and no-op restart don't cover that target"
+            (into (subvec kill-ops 0 (- (count kill-ops) 2))
+                  (concat (fault 30 31 :kill-one {:result :refused, :node "n3", :reason :peers-ineligible})
+                          (fault 31 32 :restart-one {:result :noop, :reason :none-down})))
+            (fault 33 35 :final-start {:result :all-started, :starts []})
+            (assoc kill-ledgers "n3" [{:kind :new, :end :term, :status 0}])
+            {:nodes #{"n3"}, :kinds #{}}]
+           ["only retained logs"
+            (mapv #(if (= :empty (get-in % [:value :kind])) (assoc-in % [:value :kind] :kept) %) kill-ops)
+            (assoc-in final-ops [1 :value :starts 0 :kind] :kept)
+            (-> kill-ledgers (assoc-in ["n1" 3 :kind] :kept) (assoc-in ["n3" 1 :kind] :kept))
+            {:nodes #{}, :kinds #{:empty}}]]]
+    (testing defect
+      (let [standalone (check-kill-run #{:kill} ops final ledgers)
+            mixed (check-kill-run #{:kill :partition} ops final ledgers)]
+        (is (= #{:kills} (refused-by standalone)) (pr-str standalone))
+        (is (= missing (get-in standalone [:kills :missing-coverage])))
+        (is (true? (:valid? mixed)) (pr-str mixed))))))
+
+(deftest final-start-must-succeed-in-a-kill-run
+  (doseq [final [(pop final-ops)
+                 (subvec final-ops 1)
+                 (assoc-in final-ops [1 :error] "failed to start")]]
+    (let [results (check-kill-run #{:kill} kill-ops final kill-ledgers)]
+      (is (false? (:valid? results)))
+      (is (= #{:final-start} (get-in results [:recovery :missing-cleanup])))))
+  (testing "an all-started result while the last target is down"
+    (let [final (assoc-in final-ops [1 :value] {:result :all-started, :starts []})
+          ledgers (update kill-ledgers "n3" pop)
+          results (check-kill-run #{:kill} kill-ops final ledgers)]
+      (is (false? (:valid? results)))
+      (is (false? (get-in results [:kills :valid?])))
+      (is (= [{:f :final-start, :time (ns-at 35), :reason :node-not-running}]
+             (get-in results [:kills :history-errors]))))))
+
+(deftest final-repairs-use-their-order-and-the-actual-down-state
+  (let [resume (nemesis 30 :final-resume (assoc resumed "n3" :down))
+        ops (into (subvec kill-ops 0 (- (count kill-ops) 2))
+                  (concat [(nemesis 29 :final-resume :all) resume] (take-last 2 kill-ops)))
+        result (check-kill-run #{:kill :pause} ops final-ops kill-ledgers)]
+    (is (false? (get-in result [:kills :valid?])))
+    (is (= ["n3"] (get-in result [:kills :history-errors 0 :not-down]))))
+  (let [late-heal [(nemesis 36 :final-stop-partition nil) (nemesis 37 :final-stop-partition :network-healed)]
+        result (check-history {:faults #{:kill :partition}, :settle 1, :min-recovery-ok 1}
+                              (timed-history (concat kill-ops final-ops late-heal
+                                                     [(txn 38 :invoke 0 read-one) (txn 39 :ok 0 read-result)]))
+                              (ledger-files kill-ledgers))]
+    (is (false? (get-in result [:recovery :valid?])))
+    (is (= [:final-stop-partition :final-start] (get-in result [:recovery :out-of-order])))))
+
+(defn- exercise-kill-package [report-normal?]
   (with-store
     (fn []
       (let [binary (io/file store/base-dir "kv-fixture")
@@ -423,7 +650,9 @@
             network (atom [])]
         (spit binary crash/script)
         (.setExecutable binary true)
-        (with-redefs [nodes/enter (constantly [])
+        (with-redefs [db/await-group! (fn [& _])
+                      db/start-sampler! (fn [& _])
+                      nodes/enter (constantly [])
                       nodes/net (reify net/Net
                                   (heal! [_ _] (swap! network conj :heal))
                                   net/PartitionAll
@@ -440,7 +669,7 @@
                                     (fn [g test ctx op]
                                       ; The stand-in process reports NORMAL only
                                       ; after Jepsen records final-start done.
-                                      (when (and (= :final-start (:f op))
+                                      (when (and report-normal? (= :final-start (:f op))
                                                  (= :all-started (get-in op [:value :result])))
                                         (spit (store/path! test "n1" "report-normal") ""))
                                       ; on-update handles updates instead of
@@ -449,11 +678,11 @@
                                     %))
                          jepsen/prepare-test)
                 test (assoc test :sessions (zipmap (:nodes test) (repeat (:remote test))))
-                control (:crashes (:db test))]
+                server (:db test)]
             (try
-              (doseq [node nodes/names]
-                (spit (store/path! test node "auto-normal") "")
-                (kill/found! control test node))
+              (spit (store/path! test "n1" "auto-normal") "")
+              (spit (store/path! test "n1" "fixture") "retry")
+              (doseq [node nodes/names] (jdb/setup! server test node))
               (store/with-handle [test test]
                 (let [test (store/save-0! test)
                       run (random/with-seed 493
@@ -470,16 +699,30 @@
                   (is (= [:final-stop-partition :final-resume :final-start] (mapv :f done)))
                   (is (= :network-healed (:value heal)))
                   (is (= (assoc resumed "n1" :down) (:value resume)))
-                  (is (= {:result :all-started, :starts [{:node "n1", :id 1, :kind :kept}]}
+                  (is (= {:result :all-started, :starts [{:node "n1", :id 2, :kind :kept}]}
                          (:value start)))
                   (is (<= (:time (nth finals 4)) (:started revived) (:time start)))
-                  (is (< (:time start) (get-in revived [:normal :time]) (:time (last (h/client-ops ops)))))
-                  (is (= 7 (get-in revived [:normal :committed])))
+                  (if report-normal?
+                    (do (is (< (:time start) (get-in revived [:normal :time])
+                               (:time (last (h/client-ops ops)))))
+                        (is (= 7 (get-in revived [:normal :committed]))))
+                    (is (nil? (:normal revived))))
                   (is (not-any? #(< (:index (first finals)) (:index %) (:index start)) (h/client-ops ops)))
                   (is (= :heal (last @network)))
                   (is (some #(= [:kill "-CONT"] (take 2 %)) @signals))
-                  (let [results (check-run run ops)]
-                    (is (true? (get-in results [:elle :valid?])))
-                    (is (true? (get-in results [:recovery :valid?]))))))
+                  (doseq [node nodes/names] (jdb/teardown! server test node))
+                  (let [results (check-run run ops)
+                        event (merge (dissoc (:value killed) :result)
+                                     (select-keys revived [:kind :started])
+                                     {:normal (:normal revived)})]
+                    (is (= report-normal? (:valid? results)) (pr-str results))
+                    (is (= (if report-normal? #{} #{:rejoined}) (refused-by results)))
+                    (is (= [event] (get-in results [:kills :events]))))))
               (finally
-                (doseq [node nodes/names] (kill/stop! control test node))))))))))
+                (doseq [node nodes/names] (jdb/teardown! server test node))))))))))
+
+(deftest actual-package-heals-resumes-and-starts-before-load
+  (testing "a retained return after the specific failed launch"
+    (exercise-kill-package true))
+  (testing "continued client success without a NORMAL observation"
+    (exercise-kill-package false)))
