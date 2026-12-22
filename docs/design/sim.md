@@ -388,7 +388,10 @@ the segments arriving at it.
   resets the connections of the node's remaining sockets and drops its
   listeners, whose queued connections reset too.
 - **Socket options.** `SO_KEEPALIVE`, and `TCP_NODELAY` on `AF_INET`, are
-  stored as an `int` flag and change nothing. `TCP_RTO_MAX_MS` on `AF_INET`
+  stored as an `int` flag and change nothing. The same holds for
+  `SO_REUSEADDR` at `SOL_SOCKET` on `AF_INET`: the network has no TCP
+  `TIME_WAIT` state, and a live listener still occupies its address.
+  `TCP_RTO_MAX_MS` on `AF_INET`
   sets that socket's retransmission ceiling for surviving partitions. It
   accepts a native `int` of 1000–120000 milliseconds inclusive; values
   outside that range are `-EINVAL`. It does not rearm a pending retry
