@@ -74,11 +74,9 @@
   (let [data (file test node "data")]
     (io/make-parents data)
     (.mkdir data)
-    (c/exec :sh :-c supervise "sh" (.getParent data)
-            "env" (for [[k v] kv-client/environment] (str k "=" v))
-            (:kv test) "serve" (inc (.indexOf ^java.util.List nodes/names node))
-            (.getPath data) (nodes/client-address node)
-            (map nodes/peer-address nodes/names))
+    (apply c/exec :sh :-c supervise "sh" (.getParent data)
+           "env" (for [[k v] kv-client/environment] (str k "=" v))
+           (nodes/server-command test node "serve" (.getPath data)))
     (when-not (await-number (file test node "server.pid") start-ms)
       (throw (ex-info "The server doesn't start" {:node node})))))
 

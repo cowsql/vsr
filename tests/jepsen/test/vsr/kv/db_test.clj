@@ -121,6 +121,17 @@
                             (not (.exists (path "server.exit"))))
                    (db/teardown! server test "n2"))))))))))
 
+(deftest non-crash-launcher-uses-the-fixed-run-mode
+  (doseq [[mode expected] [[nil ["serve" 2]]
+                          [:replicated ["serve" 2]]
+                          [:durable ["serve" "--durable" 2]]]]
+    (with-startup #{}
+      (fn [server test _ calls]
+        (db/setup! server (cond-> (assoc test :kv "kv-fixture")
+                            mode (assoc :durability mode)) "n2")
+        (let [argv (drop-while #(not= "kv-fixture" %) (first @calls))]
+          (is (= expected (take (count expected) (rest argv)))))))))
+
 (deftest no-sampler-without-faults
   (with-startup #{}
     (fn [server test path _]

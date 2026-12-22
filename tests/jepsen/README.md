@@ -50,7 +50,8 @@ classpath=$(lein classpath)
 This is one fault-free run. To enable faults, add `--nemesis` with any
 comma-separated combination, for example `--nemesis kill` or
 `--nemesis partition,pause,kill`. Add `--time-limit 60` for CI's fault-phase
-length. Where `cluster` needs
+length and `--durability durable` to test recovery after a whole-group crash.
+All server launches in a run use the same mode; the clients are unchanged. Where `cluster` needs
 `sudo`, put it before `./cluster`. Leiningen stays outside, since nothing in
 there reaches the internet, and root has another home without your packages.
 Use `--help` for the CLI's option summary.
@@ -58,11 +59,12 @@ Use `--help` for the CLI's option summary.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--kv PATH` | none, required | the program |
+| `--durability MODE` | `replicated` | `replicated` or `durable`; recorded with the run |
 | `--time-limit N` | 30 | seconds of load before final cleanup, if any |
 | `--rate N` | 200 | target mean transactions per second across all workers, not a hard cap |
 | `--min-ok N` | 1000 | minimum `:ok` transactions over the entire run |
 | `--nemesis FAULTS` | omitted (no faults) | any of `partition`, `pause`, `kill`, comma-separated |
-| `--nemesis-interval N` | 10 | seconds between kill cycles, or mean seconds between operations for partition or pause |
+| `--nemesis-interval N` | 10 | seconds between replicated kill cycles, basis for durable crash spacing, or mean seconds between partition or pause operations |
 | `--settle N` | 15 | seconds to settle under load after final cleanup |
 | `--recovery N` | 10 | seconds of recovery load after settling |
 | `--min-recovery-ok N` | 500 | minimum `:ok` transactions invoked after settling |
@@ -135,22 +137,29 @@ load continues:
   sends SIGSTOP to the selected processes and SIGCONT to resume them. With
   kills enabled, a target already killed returns `:down` without a signal.
   A pause does not stop the clients or restart a server.
-- **Kill.** `:kill-one` attempts SIGKILL on one server. At signal time both
-  other members must have live processes that are either founding starts or
-  have reported NORMAL since their latest launch. If the target is down or
-  the peers are ineligible, the operation records `:refused` and sends no
-  signal. It does not wait for recovery: a partition or pause might need to
-  end before a peer rejoins. Targets rotate; the same recovering member can
-  be killed again if its other two peers qualify. A delivered kill records
-  the node, attempt, signal time and role (`:primary`, `:backup` or `:unknown`).
-  An error is neither a refusal nor a successful kill.
+- **Kill.** `:kill-one` attempts SIGKILL on one server. In replicated mode both
+  peers must be live and either founding starts or observed NORMAL since their
+  latest launch. If the target is down or the peers are ineligible, the
+  operation records `:refused` without waiting or signalling. Targets rotate;
+  the same recovering member can be killed again if its other two peers qualify.
+  Durable kills do not require live or NORMAL peers. In durable mode the first
+  crash operation is `:kill-group`, after a short period of load. Group kills
+  can take two or all three live servers. A group reports `:killed-group` only
+  after sending all its signals and collecting exit status 137 for every target.
+  With fewer than two live targets it refuses with `:not-enough-live`.
+  Each kill records the node, attempt, signal time and role (`:primary`,
+  `:backup` or `:unknown`). An error is not a successful kill.
 - **Restart.** `:restart-one` is a no-op if none is down. Otherwise, after
-  collecting the killed process's exit status and leaving it down for at least
-  a second after the signal, it runs `kv recover`. Successful launches alternate
-  between `:kept` (retained log) and `:empty` (emptied data directory). Only a
-  specific ring-registration memory-lock startup failure permits a retry; the
-  failed attempt is retained and is not a successful launch. A restart reports
-  the new attempt and disk treatment without waiting for NORMAL.
+  confirming the selected process's SIGKILL exit and leaving it down at least
+  a second after the signal, it runs `kv recover`. Ordinary launches alternate
+  between `:kept` (retained log) and `:empty` (emptied data directory). A durable
+  wipe requires both peers to be live and observed NORMAL on their current
+  attempts at the wipe decision. Without that evidence it starts `:kept`
+  instead, leaving the empty turn owed. A whole-group kill always returns each
+  member `:kept`, in shuffled order and with staggered launches, including in
+  final repair. Only a specific ring-registration memory-lock startup refusal
+  permits a retry; the failed attempt is retained. A restart reports the new
+  attempt and disk treatment without waiting for NORMAL.
 
 `lein test` checks the bridge's firewall commands without a live network.
 To observe the `:one` and `:majorities-ring` cuts without starting the
@@ -170,7 +179,7 @@ stream for `--settle + --recovery` seconds. Their successful completions are:
 | --- | --- |
 | `:final-stop-partition` | `:network-healed` |
 | `:final-resume` | a map covering every node with `:resumed`, or `:down` only for a deliberately killed server that the final start brings back |
-| `:final-start` | `:all-started` in the result map, with the node, attempt and disk treatment of any launch it did, or an empty list if no launch was needed |
+| `:final-start` | `:all-started` in the result map, with the node, attempt and disk treatment of each repair launch, or an empty list if none was needed |
 
 `:final-start` checks that all expected processes run; it does not wait for
 NORMAL. Both invocations and completions use process `:nemesis` and type
@@ -221,9 +230,12 @@ kinds, and neither plan guarantees kill observations for both roles.
 Without kills, `server.early` means the node ended before its SIGTERM. In kill
 runs, `attempt.edn` keeps the disk treatment, launch and signal times where
 applicable, intended end, set-aside filenames and the first NORMAL observation
-(`:time` and `:committed`) for that attempt. Evidence is not borrowed from a
-later attempt. The servers' data directories are removed; the run keeps only
-the evidence. After a run with `sudo`, `store/` belongs to root.
+(`:time` and `:committed`) for that attempt. In durable mode this includes
+observations on founding attempts. The first attempt after a durable wipe
+carries `:emptied-at`, sampled just before the wipe even if that attempt was a
+memory-lock retry. These times use the history clock. Evidence is not borrowed
+from a later attempt. The servers' data directories are removed; the run
+keeps only the evidence. After a run with `sudo`, `store/` belongs to root.
 
 No run can be repeated exactly: the order of things is the kernel's.
 

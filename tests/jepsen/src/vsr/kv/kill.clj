@@ -9,6 +9,7 @@
             [jepsen [control :as c]
                     [generator :as gen]
                     [nemesis :as nemesis]
+                    [random :as random]
                     [store :as store]
                     [util :as util]]
             [vsr.kv [client :as client] [nodes :as nodes]])
@@ -23,6 +24,8 @@
 (def ^:private retries 3)
 
 (defn controller [] (atom {:nodes {}, :turn 0, :next-kind :kept}))
+
+(defn- durable? [test] (= :durable (:durability test)))
 
 (defn- path ^File [test node & names]
   (.getCanonicalFile (apply store/path test node names)))
@@ -48,7 +51,7 @@
 
 (defn- retain! [attempt evidence]
   (let [rec (select-keys (swap! attempt merge evidence)
-                         [:id :kind :started :normal :at :end :aside :diagnostic :launched?])
+                         [:id :kind :started :normal :at :end :aside :diagnostic :launched? :emptied-at])
         tmp (artifact attempt "attempt.edn.tmp")]
     (spit tmp (str (pr-str rec) "\n"))
     (when-not (.renameTo tmp (artifact attempt "attempt.edn"))
@@ -68,19 +71,25 @@
           (when (and (not (#{\Z \X \x} state)) (.isAlive p)) state))
         (catch NoSuchFileException _ nil)))))
 
-(defn- replica [node] (inc (.indexOf ^java.util.List nodes/names node)))
-
 (defn- read-status [node line]
   (when-let [[_ n state view primary committed]
              (re-matches #"kv (\d+): ([a-z ]+), view (\d+), primary (\d+), committed (\d+)" line)]
-    (when (= (replica node) (parse-long n))
+    (when (= (nodes/replica-id node) (parse-long n))
       {:state state, :view (parse-long view), :primary (parse-long primary),
        :committed (parse-long committed)})))
+
+(defn- record-normal! [attempt committed]
+  (retain! attempt {:normal {:time (util/relative-time-nanos), :committed committed}}))
 
 (defn- scan!
   "Read only new, complete lines for this attempt. Record the first NORMAL
    observed, not the last one in the log after the load stops."
-  [node attempt]
+  [test node attempt]
+  ; Founding setup precedes Jepsen's clock. A real line read there can
+  ; seed the first in-test observation, but not a fabricated time zero.
+  (when (and util/*relative-time-origin* (not (:normal @attempt)))
+    (when-let [committed (:founding-normal @attempt)]
+      (record-normal! attempt committed)))
   (with-open [log (RandomAccessFile. (artifact attempt "server.log") "r")]
     (.seek log (:offset @attempt))
     (let [end (.length log)]
@@ -91,14 +100,17 @@
               (.seek log (dec next))
               (when (and (<= next end) (= 10 (.read log)))
                 (swap! attempt assoc :offset next)
-                (when (str/starts-with? line (str "kv " (replica node) ": started over "))
+                (when (str/starts-with? line (str "kv " (nodes/replica-id node) ": started over "))
                   (swap! attempt assoc :startup? true))
                 (when-let [status (read-status node line)]
                   (swap! attempt assoc :latest status)
-                  (when (and (= "normal" (:state status))
-                             (:started @attempt) (not (:normal @attempt)))
-                    (retain! attempt {:normal {:time (util/relative-time-nanos)
-                                              :committed (:committed status)}})))
+                  (when (and (= "normal" (:state status)) (not (:normal @attempt)))
+                    (cond
+                      (or (:started @attempt) (and (durable? test) util/*relative-time-origin*))
+                      (record-normal! attempt (:committed status))
+
+                      (and (durable? test) (not (:founding-normal @attempt)))
+                      (swap! attempt assoc :founding-normal (:committed status)))))
                 (recur)))))))))
 
 (defn observe! [control test]
@@ -107,7 +119,7 @@
                           :let [attempt (current control node)]
                           :when (and attempt (not (:end @attempt)) (live-state attempt))]
                       [node attempt]))]
-      (doseq [[node attempt] live] (scan! node attempt))
+      (doseq [[node attempt] live] (scan! test node attempt))
       (boolean (seq live)))))
 
 (defn- aside [test node]
@@ -145,10 +157,9 @@
 (defn- process! [test node kind ^File directory ^File data]
   ; nsenter only enters the network namespace. It execs kv in this same PID
   ; namespace, so the PID we signal and the child we reap are the same process.
-  (let [args (into (vec (nodes/enter node))
-                   (concat [(:kv test) (if (= :new kind) "serve" "recover")
-                            (str (replica node)) (.getPath data) (nodes/client-address node)]
-                           (map nodes/peer-address nodes/names)))
+  (let [command (if (= :new kind) "serve" "recover")
+        args (into (vec (nodes/enter node)) (map str)
+                   (nodes/server-command test node command (.getPath data)))
         builder (doto (ProcessBuilder. ^java.util.List args)
                   (.directory directory)
                   (.redirectInput (io/file "/dev/null"))
@@ -157,7 +168,7 @@
     (.putAll (.environment builder) client/environment)
     (.start builder)))
 
-(defn- launch! [control test node kind]
+(defn- launch! [control test node kind emptied-at]
   (let [id (if-let [old (current control node)] (inc (:id @old)) 0)
         directory (path test node "attempts" (str id))
         data (path test node "data")
@@ -166,7 +177,9 @@
     (when-not (and (.mkdir directory) (or (.isDirectory data) (.mkdir data)))
       (throw (ex-info "Couldn't make fresh launch evidence and data directories" {:node node, :id id})))
     (swap! control assoc-in [:nodes node] attempt)
-    (retain! attempt (if (= kind :new) {} {:started (util/relative-time-nanos)}))
+    (retain! attempt (cond-> {}
+                       (not= kind :new) (assoc :started (util/relative-time-nanos))
+                       emptied-at (assoc :emptied-at emptied-at)))
     (let [^Process p (process! test node kind directory data)]
       (swap! attempt assoc :process p)
       (spit (artifact attempt "server.pid") (str (.pid p) "\n")))
@@ -178,7 +191,7 @@
       (if-not (live-state attempt)
         (collect! test node attempt)
         (do
-          (scan! node attempt)
+          (scan! test node attempt)
           (cond
             (and (:startup? @attempt) (live-state attempt))
             (do (retain! attempt {:launched? true}) nil)
@@ -195,7 +208,7 @@
 
 (defn found! [control test node]
   (locking control
-    (let [attempt (launch! control test node :new)]
+    (let [attempt (launch! control test node :new nil)]
       (when-let [status (await-launch! test node attempt)]
         (throw (start-error node attempt status))))))
 
@@ -226,14 +239,24 @@
   (let [{:keys [view primary] :as target} (:latest @(current control node))
         others (map #(-> (current control %) deref :latest) (remove #{node} (:nodes test)))]
     (if (and (not (#{\T \t} state)) (= "normal" (:state target))
-             (some #{primary} (map replica (:nodes test)))
+             (some #{primary} (map nodes/replica-id (:nodes test)))
              (every? #(and (:view %) (<= (:view %) view)
                            (or (< (:view %) view) (= (:primary %) primary))) others))
-      (if (= primary (replica node)) :primary :backup)
+      (if (= primary (nodes/replica-id node)) :primary :backup)
       :unknown)))
+
+(defn- require-complete-group! [control]
+  (when (:incomplete-group? @control)
+    (throw (ex-info "A group SIGKILL is incomplete" {}))))
+
+(defn- signal-kill! [attempt node role]
+  (let [at (util/relative-time-nanos)]
+    (when (deliver-signal! :kill attempt)
+      {:node node, :id (:id @attempt), :at at, :role role})))
 
 (defn kill-one! [control test]
   (locking control
+    (require-complete-group! control)
     (observe! control test)
     (let [{:keys [turn retry-target last-killed re-killed?]} @control
           members (:nodes test)
@@ -242,11 +265,12 @@
                  retry-target preferred)
           attempt (current control node)
           state (running-state! node attempt)
-          peers (filterv (fn [peer]
-                           (let [a (current control peer)]
-                             (not (and (running-state! peer a)
-                                       (or (= :new (:kind @a)) (:normal @a))))))
-                         (remove #{node} members))]
+          peers (when-not (durable? test)
+                  (filterv (fn [peer]
+                             (let [a (current control peer)]
+                               (not (and (running-state! peer a)
+                                         (or (= :new (:kind @a)) (:normal @a))))))
+                           (remove #{node} members)))]
       (swap! control dissoc :retry-target)
       (cond
         (not state) {:result :refused, :node node, :reason :already-down}
@@ -258,57 +282,119 @@
                                  (not= :kill (:end @(current control last-killed))))
                         (swap! control assoc :retry-target last-killed))
                       {:result :refused, :node node, :reason :peers-ineligible, :peers peers})
-        :else (let [role (role control test node state)
-                    at (util/relative-time-nanos)]
-                (when-not (deliver-signal! :kill attempt)
-                  (throw (ex-info "Couldn't deliver SIGKILL" {:node node, :id (:id @attempt)})))
-                (retain! attempt {:at at, :end :kill})
+        :else (let [kill (or (signal-kill! attempt node (role control test node state))
+                             (throw (ex-info "Couldn't deliver SIGKILL" {:node node, :id (:id @attempt)})))]
+                (retain! attempt {:at (:at kill), :end :kill})
                 (swap! control assoc :last-killed node)
                 (if (= node preferred)
                   (swap! control #(-> % (update :turn inc) (dissoc :re-killed?)))
                   (swap! control assoc :re-killed? true))
-                {:result :killed, :node node, :id (:id @attempt), :at at, :role role})))))
+                (assoc kill :result :killed))))))
+
+(defn- confirm-kill! [test node attempt]
+  (when-not (= 137 (collect! test node attempt))
+    (throw (ex-info "A commanded SIGKILL didn't produce a SIGKILL exit" {:node node, :id (:id @attempt)}))))
+
+(defn- kill-group! [control test]
+  (locking control
+    (when-not (durable? test)
+      (throw (ex-info "A group SIGKILL requires durable mode" {})))
+    (require-complete-group! control)
+    (observe! control test)
+    (let [live (vec (for [node (:nodes test)
+                          :let [attempt (current control node)
+                                state (running-state! node attempt)]
+                          :when state]
+                      [node attempt (role control test node state)]))
+          whole? (and (= 3 (count live)) (not (:pair-next? @control)))]
+      (if (< (count live) 2)
+        {:result :refused, :reason :not-enough-live}
+        (let [targets (vec (take (if whole? 3 2) (random/shuffle live)))]
+          ; The interpreter may continue after an exception. Do not let a
+          ; partial group launch replacements, even during final repair.
+          (swap! control assoc :incomplete-group? true)
+          (let [kills (mapv (fn [[node attempt role]] (signal-kill! attempt node role)) targets)
+                sent (keep identity kills)]
+            ; Issue all signals before waiting for any exit.
+            (doseq [{:keys [node at]} sent]
+              (retain! (current control node) {:at at, :end :kill, :whole? whole?}))
+            (let [statuses (mapv (fn [{:keys [node]}] (collect! test node (current control node))) sent)]
+              (when-not (and (= (count targets) (count sent)) (every? #{137} statuses))
+                (throw (ex-info "Couldn't confirm the group's SIGKILL exits"
+                                {:kills kills, :statuses statuses}))))
+            (swap! control assoc :incomplete-group? false, :pair-next? whole?)
+            {:result :killed-group, :kills kills}))))))
 
 (defn- down-nodes! [control test]
-  (filterv #(not (running-state! % (current control %))) (:nodes test)))
+  (require-complete-group! control)
+  (let [down (filterv #(not (running-state! % (current control %))) (:nodes test))]
+    (if (durable? test)
+      ; The group signal order was shuffled. Return members in that order.
+      (sort-by #(:at @(current control %)) down)
+      (if (<= (count down) 1)
+        down
+        (throw (ex-info "More than one server is down" {:nodes down}))))))
+
+(defn- empty-eligible? [control test node]
+  (observe! control test)
+  (every? (fn [peer]
+            (let [attempt (current control peer)]
+              (and (running-state! peer attempt) (:normal @attempt))))
+          (remove #{node} (:nodes test))))
+
+(defn- stagger-whole-returns! [control test]
+  (let [after (+ (util/relative-time-nanos) (random/long 250000000 750000000))]
+    (doseq [node (down-nodes! control test)
+            :let [attempt (current control node)]
+            :when (:whole? @attempt)]
+      (swap! attempt assoc :restart-after after))))
 
 (defn- restart! [control test node]
   (let [old (current control node)
-        kind (:next-kind @control)]
+        want (:next-kind @control)
+        whole? (:whole? @old)
+        durable (durable? test)
+        earliest (max (+ (:at @old) minimum-down-ns) (:restart-after @old 0))]
     (loop []
-      (let [remaining (- (+ (:at @old) minimum-down-ns) (util/relative-time-nanos))]
+      (let [remaining (- earliest (util/relative-time-nanos))]
         (when (pos? remaining)
           (util/sleep (/ remaining 1000000.0))
           (recur))))
-    (when-not (= 137 (collect! test node old))
-      (throw (ex-info "A commanded SIGKILL didn't produce a SIGKILL exit" {:node node, :id (:id @old)})))
-    (when (= :empty kind) (wipe! test node))
-    (loop [left retries]
-      (let [attempt (launch! control test node kind)]
-        (if-let [status (await-launch! test node attempt)]
-          (if-let [diagnostic (when (and (pos? left) (= 1 status) (not (:startup? @attempt)))
-                                (memlock-diagnostic (slurp (artifact attempt "server.log"))))]
-            (do (retain! attempt {:end :memlock-retry, :diagnostic diagnostic})
-                (Thread/sleep 250)
-                (recur (dec left)))
-            (throw (start-error node attempt status)))
-          (do (swap! control assoc :next-kind (if (= :kept kind) :empty :kept))
-              {:node node, :id (:id @attempt), :kind kind}))))))
+    (confirm-kill! test node old)
+    (let [kind (if (or whole? (and durable (= :empty want) (not (empty-eligible? control test node))))
+                 :kept
+                 want)
+          emptied-at (when (= :empty kind)
+                       (let [at (when durable (util/relative-time-nanos))]
+                         (wipe! test node)
+                         at))]
+      (loop [left retries, at emptied-at]
+        (let [attempt (launch! control test node kind at)]
+          (if-let [status (await-launch! test node attempt)]
+            (if-let [diagnostic (when (and (pos? left) (= 1 status) (not (:startup? @attempt)))
+                                  (memlock-diagnostic (slurp (artifact attempt "server.log"))))]
+              (do (retain! attempt {:end :memlock-retry, :diagnostic diagnostic})
+                  (Thread/sleep 250)
+                  (recur (dec left) nil))
+              (throw (start-error node attempt status)))
+            (do ; A forced kept return or fallback does not spend the turn.
+                (when (and (not whole?) (= want kind))
+                  (swap! control assoc :next-kind (if (= :kept kind) :empty :kept)))
+                (when whole? (stagger-whole-returns! control test))
+                {:node node, :id (:id @attempt), :kind kind})))))))
 
 (defn restart-one! [control test]
   (locking control
-    (let [down (down-nodes! control test)]
-      (case (count down)
-        0 {:result :noop, :reason :none-down}
-        1 (assoc (restart! control test (first down)) :result :started)
-        (throw (ex-info "More than one server is down" {:nodes down}))))))
+    (if-let [node (first (down-nodes! control test))]
+      (assoc (restart! control test node) :result :started)
+      {:result :noop, :reason :none-down})))
 
 (defn final-start! [control test]
   (locking control
-    (let [start (restart-one! control test)]
+    (let [starts (mapv #(restart! control test %) (down-nodes! control test))]
       (when (seq (down-nodes! control test))
         (throw (ex-info "A server is still down after final start" {})))
-      {:result :all-started, :starts (if (= :started (:result start)) [(dissoc start :result)] [])})))
+      {:result :all-started, :starts starts})))
 
 (defn pause-or-resume! [control node signal]
   (locking control
@@ -318,9 +404,10 @@
             (if (= :pause signal) :paused :resumed))
         :down))))
 
-(defrecord CrashFault [control observer]
+(defrecord CrashFault [control observer durability]
   nemesis/Reflection
-  (fs [_] #{:kill-one :restart-one :restart-all})
+  (fs [_] (cond-> #{:kill-one :restart-one :restart-all}
+            (= :durable durability) (conj :kill-group)))
 
   nemesis/Nemesis
   (setup! [this test]
@@ -328,13 +415,15 @@
           ; A future inherits the same Jepsen relative clock as this setup.
           worker (future
                    (loop []
-                     (when (and (not (deref done 50 false)) (observe! control test))
-                       (recur))))]
+                     (when-not (deref done 50 false)
+                       (when (or (observe! control test) (durable? test))
+                         (recur)))))]
       (assoc this :observer {:done done, :worker worker})))
 
   (invoke! [_ test op]
     (assoc op :value (case (:f op)
                        :kill-one    (kill-one! control test)
+                       :kill-group  (kill-group! control test)
                        :restart-one (restart-one! control test)
                        :restart-all (final-start! control test))))
 
@@ -343,13 +432,27 @@
       (deliver done true)
       @worker)))
 
-(defn package [control interval]
-  {:nemesis (->CrashFault control nil)
-   ; In a 60 s kill-only run this gives six target turns at the default
-   ; interval, instead of barely fitting three: refusals leave a later turn.
-   :generator (gen/delay (/ interval 2)
-                         (cycle [{:type :info, :f :kill-one}
-                                 {:type :info, :f :restart-one}]))
+(defn- durable-generator [interval]
+  (let [gap (long (* 1e9 (/ interval 8)))
+        ; The first crash operation is always a group kill; neither of the
+        ; other fault packages kills a process. Give clients time to write.
+        ; Three restart slots after each group also cover a whole-group return.
+        cycle-fs [:kill-group :restart-one :restart-one :restart-one
+                  :kill-one :restart-one :kill-one :restart-one]]
+    (gen/phases
+      (gen/sleep (/ interval 4))
+      (gen/stagger-nanos #(random/long gap (* 2 gap))
+                         (cycle (map #(hash-map :type :info, :f %) cycle-fs))))))
+
+(defn package [control interval durability]
+  {:nemesis (->CrashFault control nil durability)
+   :generator (if (= :durable durability)
+                (durable-generator interval)
+                ; In a 60 s kill-only run this gives six target turns at the
+                ; default interval: refusals leave a later turn.
+                (gen/delay (/ interval 2)
+                           (cycle [{:type :info, :f :kill-one}
+                                   {:type :info, :f :restart-one}])))
    :final-generator [{:type :info, :f :restart-all}]})
 
 (defn stop! [control test node]

@@ -63,7 +63,7 @@
 
 (def ^:private partition-targets [:one :majorities-ring :bridge])
 
-(defn- fault-package [db faults interval]
+(defn- fault-package [db faults interval durability]
   (let [options {:db db, :faults faults, :interval interval
                  :partition {:targets partition-targets}
                  :pause     {:targets [:one :all]}}
@@ -72,7 +72,7 @@
                    (faults :partition) (conj (update (combined/partition-package options)
                                                       :nemesis with-bridge))
                    (faults :pause)     (conj (combined/db-package options))
-                   (faults :kill)      (conj (kill/package (:crashes db) interval)))
+                   (faults :kill)      (conj (kill/package (:crashes db) interval durability)))
         {:keys [nemesis] :as package} (combined/compose-packages packages)
         fs (remove #{:start :kill} (nemesis/fs nemesis))
         final-fs (into {} (map checker/final-repairs) faults)
@@ -95,9 +95,12 @@
 
 (defn kv-test
   "Jepsen's test map, from the options of the command line."
-  [{:keys [faults nemesis-interval rate time-limit] :as options}]
-  (let [db (db/servers)
-        package (when (seq faults) (fault-package db faults nemesis-interval))]
+  [{:keys [faults nemesis-interval rate time-limit durability]
+    :or {durability :replicated}
+    :as options}]
+  (let [options (assoc options :durability durability)
+        db (db/servers)
+        package (when (seq faults) (fault-package db faults nemesis-interval durability))]
     (merge tests/noop-test
            options
            {:name        "kv"
@@ -121,6 +124,10 @@
     :parse-fn #(.getCanonicalPath (io/file %))
     :validate [#(.canExecute (io/file %)) "Must be a program"]
     :missing "--kv PATH is required"]
+   [nil "--durability MODE" "Server durability: replicated or durable"
+    :default :replicated
+    :parse-fn {"replicated" :replicated, "durable" :durable}
+    :validate [#{:replicated :durable} "Use replicated or durable"]]
    [nil "--time-limit N" "Seconds of load (with faults, before final cleanup)"
     :default 30
     :parse-fn parse-long
@@ -138,7 +145,7 @@
     :default #{}
     :parse-fn #(into #{} (map keyword) (str/split % #"," -1))
     :validate [#(and (seq %) (every? #{:partition :pause :kill} %)) "Use partition, pause, and/or kill"]]
-   [nil "--nemesis-interval N" "Seconds between kill cycles, or mean seconds between partition or pause operations"
+   [nil "--nemesis-interval N" "Seconds between replicated kill cycles, basis for durable crash spacing, or mean seconds between partition or pause operations"
     :default 10
     :parse-fn parse-long
     :validate [(fnil pos? 0) "Must be a positive integer"]]
