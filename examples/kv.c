@@ -13,30 +13,37 @@ static int usage(const char *problem, const char *argument)
     if (problem != NULL) {
         fprintf(stderr, "kv: %s: %s\n", problem, argument);
     }
-    fputs(
-        "usage: kv serve NODE DIRECTORY CLIENT-ADDRESS PEER-1 PEER-2 PEER-3\n"
-        "       kv recover NODE DIRECTORY CLIENT-ADDRESS PEER-1 PEER-2 PEER-3\n"
-        "       kv client CLIENT-ADDRESS-1 CLIENT-ADDRESS-2 "
-        "CLIENT-ADDRESS-3\n"
-        "\n"
-        "NODE is 1, 2 or 3, PEER-i the peer address of node i. An address "
-        "is A.B.C.D:PORT.\n"
-        "DIRECTORY must exist. Use serve with an empty directory for a new "
-        "group only.\n"
-        "Use recover for an existing member, with its previous log or an "
-        "empty directory.\n",
-        stderr);
+    fputs("usage: kv serve [--durable] NODE DIRECTORY CLIENT-ADDRESS PEER-1 "
+          "PEER-2 PEER-3\n"
+          "       kv recover [--durable] NODE DIRECTORY CLIENT-ADDRESS PEER-1 "
+          "PEER-2 PEER-3\n"
+          "       kv client CLIENT-ADDRESS-1 CLIENT-ADDRESS-2 "
+          "CLIENT-ADDRESS-3\n"
+          "\n"
+          "NODE is 1, 2 or 3, PEER-i the peer address of node i. An address "
+          "is A.B.C.D:PORT.\n"
+          "DIRECTORY must exist. Use serve with an empty directory for a new "
+          "group only.\n"
+          "Use recover for an existing member, with its previous log or an "
+          "empty directory.\n"
+          "Servers use replicated mode unless --durable is given. Use the same "
+          "mode for all starts of the group.\n",
+          stderr);
     return KV_USAGE;
 }
 
 static int serve(char **arguments, int count, enum vsr_start_mode start_mode)
 {
-    struct kv_server_options options;
+    struct kv_server_options options = {.durability = VSR_REPLICATED};
 
+    if (count > 0 && strcmp(arguments[0], "--durable") == 0) {
+        options.durability = VSR_DURABLE;
+        ++arguments;
+        --count;
+    }
     if (count != 3 + (int)KV_NODES) {
         return usage(NULL, NULL);
     }
-    memset(&options, 0, sizeof(options));
     if (strlen(arguments[0]) != 1 || arguments[0][0] < '1' ||
         arguments[0][0] > '0' + (int)KV_NODES) {
         return usage("not a node", arguments[0]);

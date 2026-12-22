@@ -1,6 +1,7 @@
 #!/bin/sh
 # Tries the key-value service over loopback: three servers, a few clients,
-# recovery with and without a log, then a clean stop. See examples/README.md.
+# replicated recovery with and without a log, and durable recovery after all
+# three crash. See examples/README.md.
 #
 #     kv-loopback [PROGRAM]
 #
@@ -43,10 +44,11 @@ fail() {
 }
 
 check_sanitizers() {
-    if grep -Eq 'Sanitizer|runtime error' "$directory"/server-*.log \
-        "$directory"/*.err; then
-        fail 'a sanitizer reported something'
-    fi
+    for log in "$directory"/server-*.log "$directory"/*.err; do
+        if [ -f "$log" ] && grep -Eq 'Sanitizer|runtime error' "$log"; then
+            fail 'a sanitizer reported something'
+        fi
+    done
 }
 
 alive() {
@@ -74,6 +76,26 @@ ended() {
     wait "$1"
 }
 
+# Check argument handling before trying to make a ring.
+expect_usage() {
+    diagnostic=$1
+    shift
+    "$program" "$@" >/dev/null 2>"$directory/arguments.err"
+    status=$?
+    [ "$status" -eq 2 ] || fail "kv $*: expected usage status 2, got $status"
+    sed -n '1p' "$directory/arguments.err" | grep -Fq "$diagnostic" ||
+        fail "kv $*: wrong diagnostic"
+    check_sanitizers
+}
+
+for command in serve recover; do
+    expect_usage 'not an address: invalid' "$command" --durable 1 "$directory" \
+        invalid 127.0.0.1:7000 127.0.0.2:7000 127.0.0.3:7000
+    expect_usage 'usage: kv' "$command" 1 --durable "$directory" \
+        invalid 127.0.0.1:7000 127.0.0.2:7000 127.0.0.3:7000
+done
+expect_usage 'usage: kv' client --durable invalid 127.0.0.2:7100 127.0.0.3:7100
+
 # ---------------------------------------------------------------------------
 # Servers
 # ---------------------------------------------------------------------------
@@ -82,19 +104,44 @@ ended() {
 # shellcheck disable=SC2046 # Two numbers, two words.
 set -- $(od -An -N2 -tu1 /dev/urandom)
 net=127.$(($1 % 254 + 1)).$(($2 % 254 + 1))
-one=$net.1:7100
-two=$net.2:7100
-three=$net.3:7100
+# A separate directory and set of ports for each group.
+select_group() {
+    stores=$directory/$1
+    server_logs=$directory/server-$1
+    durable_flag=
+    if [ "$1" = durable ]; then
+        durable_flag=--durable
+    fi
+    client_port=$2
+    peer_port=$3
+    one=$net.1:$client_port
+    two=$net.2:$client_port
+    three=$net.3:$client_port
+    mkdir "$stores" || fail "cannot make the $1 group directory"
+}
 
-# start_server COMMAND NODE ATTEMPT: a new PID and log for every launch.
+# start_server COMMAND NODE ATTEMPT: a new PID and log each time.
 start_server() {
-    server_log="$directory/server-$2-$3.log"
-    # A restart must not hold any client pipes open.
-    "$program" "$1" "$2" "$directory/$2" "$net.$2:7100" \
-        "$net.1:7000" "$net.2:7000" "$net.3:7000" \
+    server_log="$server_logs-$2-$3.log"
+    # A restart must not hold any client pipes open. Flag, if present, is first.
+    "$program" "$1" ${durable_flag:+"$durable_flag"} "$2" "$stores/$2" \
+        "$net.$2:$client_port" "$net.1:$peer_port" "$net.2:$peer_port" "$net.3:$peer_port" \
         3>&- 4<&- 5>&- 6<&- 2>"$server_log" &
     server_pid=$!
     running="$running $server_pid"
+}
+
+start_group() {
+    servers=
+    for node in 1 2 3; do
+        mkdir "$stores/$node" || fail "cannot make the store for server $node"
+        start_server serve "$node" new
+        servers="$servers $server_pid"
+    done
+}
+
+normal_logged() {
+    grep -q "^kv $1: normal, view " "$2"
 }
 
 # wait_normal PID NODE LOG: only the current process's status is evidence.
@@ -102,7 +149,7 @@ start_server() {
 wait_normal() {
     normal_tries=0
     while alive "$1"; do
-        if grep -q "^kv $2: normal, view " "$3"; then
+        if normal_logged "$2" "$3"; then
             return 0
         fi
         normal_tries=$((normal_tries + 1))
@@ -114,12 +161,21 @@ wait_normal() {
     return 1
 }
 
-set -- # Current server PIDs, in node order.
-for node in 1 2 3; do
-    mkdir "$directory/$node" || exit 1
-    start_server serve "$node" new
-    set -- "$@" "$server_pid"
-done
+require_founded() {
+    node=1
+    for child do
+        if ! wait_normal "$child" "$node" "$server_logs-$node-new.log"; then
+            ended "$child"
+            fail "server $node ended with status $?"
+        fi
+        node=$((node + 1))
+    done
+}
+
+select_group replicated 7100 7000
+start_group
+# shellcheck disable=SC2086 # Three current PIDs, in node order.
+set -- $servers
 echo "servers on $net.1, $net.2 and $net.3"
 
 # A client says `info` after 5 seconds without an answer, so this ends.
@@ -152,14 +208,7 @@ until [ "$(echo 'get ready' | "$program" client "$one" "$two" "$three" \
         fail 'no transaction commits'
     fi
 done
-node=1
-for child do
-    if ! wait_normal "$child" "$node" "$directory/server-$node-new.log"; then
-        ended "$child"
-        fail "server $node ended with status $?"
-    fi
-    node=$((node + 1))
-done
+require_founded "$@"
 echo 'the group answers'
 
 # ---------------------------------------------------------------------------
@@ -262,39 +311,79 @@ echo 'a client takes the addresses in any order'
 # Recovery within the one-member failure budget
 # ---------------------------------------------------------------------------
 
-kill_server() {
+signal_kill() {
     if ! alive "$1" || ! kill -KILL "$1"; then
         fail "server $1 ended before SIGKILL"
     fi
+}
+
+reap_killed() {
     ended "$1"
     status=$?
     [ "$status" -eq 137 ] || fail "server $1 ended with status $status, not SIGKILL"
-    # Reaping the process is not a ring drain. Give the kernel time to retire
-    # its outstanding I/O and unlock its buffers before reopening the log.
+}
+
+wait_after_kill() {
+    # Give the old rings time to retire outstanding I/O and unlock buffers.
+    # Neither reaping nor this delay establishes a fence for file effects.
     sleep 1
 }
 
-recover_server() {
-    attempt=1
-    registration="^kv $1: failed: (the ring|the engine's payload pool|the replica and its log's buffers):"
+kill_server() {
+    signal_kill "$1"
+    reap_killed "$1"
+    wait_after_kill
+}
+
+# recover_servers NODE...: launch the whole batch before waiting, then check
+# each live process's own log. Keep the node:PID:attempt entries in order
+# while replacing dead attempts. Return the recovered PIDs in that order.
+recover_servers() {
+    for node do
+        start_server recover "$node" recover-1
+        shift
+        set -- "$@" "$node:$server_pid:1"
+    done
+    recovery_tries=0
     while :; do
-        start_server recover "$1" "recover-$attempt"
-        if wait_normal "$server_pid" "$1" "$server_log"; then
-            return
-        fi
-        ended "$server_pid"
-        status=$?
-        # A dead ring can still be locking memory. Retry only the startup
-        # diagnostic for that case, never a failure after successful attach.
-        if [ "$attempt" -ge 5 ] || [ "$status" -ne 1 ] ||
-            ! grep -Eq "$registration no more memory can be locked\. RLIMIT_MEMLOCK " "$server_log" ||
-            grep -q "^kv $1: started over " "$server_log"; then
-            fail "server $1 recovery attempt $attempt ended with status $status"
-        fi
-        check_sanitizers
-        echo "server $1: ring memory still locked, retrying recovery" >&2
-        attempt=$((attempt + 1))
-        sleep 1
+        recovered=
+        pending=0
+        for recovery do
+            node=${recovery%%:*}
+            attempt=${recovery##*:}
+            pid_and_attempt=${recovery#*:}
+            recovery_pid=${pid_and_attempt%:*}
+            recovery_log="$server_logs-$node-recover-$attempt.log"
+            if ! alive "$recovery_pid"; then
+                ended "$recovery_pid"
+                status=$?
+                registration="^kv $node: failed: (the ring|the engine's payload pool|the replica and its log's buffers):"
+                # Retry only memory held by a dead ring, never a failure
+                # after successful attach.
+                if [ "$attempt" -ge 5 ] || [ "$status" -ne 1 ] ||
+                    ! grep -Eq "$registration no more memory can be locked\. RLIMIT_MEMLOCK " "$recovery_log" ||
+                    grep -q "^kv $node: started over " "$recovery_log"; then
+                    fail "server $node recovery attempt $attempt ended with status $status"
+                fi
+                check_sanitizers
+                echo "server $node: ring memory still locked, retrying recovery" >&2
+                attempt=$((attempt + 1))
+                sleep 1
+                start_server recover "$node" "recover-$attempt"
+                recovery_pid=$server_pid
+                recovery_tries=0
+                pending=1
+            elif ! normal_logged "$node" "$recovery_log"; then
+                pending=1
+            fi
+            recovered="${recovered:+$recovered }$recovery_pid"
+            shift
+            set -- "$@" "$node:$recovery_pid:$attempt"
+        done
+        [ "$pending" -eq 1 ] || return 0
+        recovery_tries=$((recovery_tries + 1))
+        [ "$recovery_tries" -lt 300 ] || fail 'the recovering servers did not all report NORMAL'
+        sleep 0.1
     done
 }
 
@@ -304,11 +393,11 @@ if ! alive "$2" || ! alive "$3"; then
 fi
 kill_server "$1"
 expect a 'append restarts 2' 'ok append restarts 2'
-kept_log="$directory/1/log"
+kept_log="$stores/1/log"
 [ -s "$kept_log" ] || fail 'server 1 left no log'
 inode=$(stat -c %i "$kept_log") || fail 'cannot stat the retained log'
-recover_server 1
-set -- "$server_pid" "$2" "$3"
+recover_servers 1
+set -- "$recovered" "$2" "$3"
 [ "$(stat -c %i "$kept_log")" = "$inode" ] || fail 'server 1 replaced its log'
 echo 'server 1 recovered with its log'
 
@@ -320,11 +409,11 @@ fi
 kill_server "$2"
 expect b 'append restarts 3' 'ok append restarts 3'
 expect a 'get restarts' 'ok get restarts 1 2 3'
-if ! rm -rf "$directory/2" || ! mkdir "$directory/2"; then
+if ! rm -rf "$stores/2" || ! mkdir "$stores/2"; then
     fail 'cannot empty server 2 directory'
 fi
-recover_server 2
-set -- "$1" "$server_pid" "$3"
+recover_servers 2
+set -- "$1" "$recovered" "$3"
 echo 'server 2 recovered without its log'
 
 exec 3>&- 5>&-
@@ -344,17 +433,67 @@ fi
 echo 'a client without a server gives up after 5 s and exits 1'
 
 # ---------------------------------------------------------------------------
-# The stop
+# Stop a group, then check recovery of a separate durable group.
 # ---------------------------------------------------------------------------
 
-for child do
-    if ! alive "$child" || ! kill -TERM "$child"; then
-        fail "server $child ended early"
-    fi
-done
-for child do
-    ended "$child" || fail "server $child ended with status $?"
-done
+stop_servers() {
+    for child do
+        if ! alive "$child" || ! kill -TERM "$child"; then
+            fail "server $child ended early"
+        fi
+    done
+    for child do
+        ended "$child" || fail "server $child ended with status $?"
+    done
+    check_sanitizers
+    echo 'the servers exit 0 at SIGTERM'
+}
+
+stop_servers "$@"
+select_group durable 7200 7300
+start_group
+# shellcheck disable=SC2086 # Three current PIDs, in node order.
+set -- $servers
+require_founded "$@"
+
+answer=$(printf '%s\n' 'append durable 21' 'append durable -22' \
+    'append other 5; append durable 23' | "$program" client "$one" "$two" "$three" \
+    2>"$directory/durable-append.err") || fail "durable appends: client status $?"
+[ "$answer" = 'ok append durable 21
+ok append durable -22
+ok append other 5; append durable 23' ] || fail "durable appends: $answer"
+
+# Signal the entire group and reap every exit before launching a replacement.
+for child do signal_kill "$child"; done
+for child do reap_killed "$child"; done
+wait_after_kill
+
+durable_logs() {
+    for node in 1 2 3; do
+        log="$stores/$node/log"
+        [ -s "$log" ] && stat -c '%d:%i' "$log" || return 1
+    done
+}
+
+logs=$(durable_logs) || fail 'the durable group did not leave three logs'
+recover_servers 1 2 3
+# shellcheck disable=SC2086 # Three current PIDs, in node order.
+set -- $recovered
+[ "$(durable_logs)" = "$logs" ] || fail 'a durable server replaced its log'
+answer=$(printf '%s\n' 'get durable; get other' | "$program" client "$one" "$two" "$three" \
+    2>"$directory/durable-read.err") || fail "recovered durable read: client status $?"
+[ "$answer" = 'ok get durable 21 -22 23; get other 5' ] || fail "recovered durable read: $answer"
+echo 'the whole durable group recovered its acknowledged appends'
+stop_servers "$@"
+
+# No flag: the retained durable store must refuse a replicated start.
+durable_flag=
+start_server recover 1 wrong-mode
+ended "$server_pid"
+status=$?
+[ "$status" -eq 1 ] || fail "wrong-mode recover: expected status 1, got $status"
+grep -Fq 'incompatible durability mode: stored durable, requested replicated' "$server_log" ||
+    fail 'wrong-mode recover did not diagnose the durability mismatch'
 check_sanitizers
-echo 'the servers exit 0 at SIGTERM'
+echo 'replicated recovery refuses a durable store'
 echo 'kv-loopback: all is right'

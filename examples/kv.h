@@ -33,6 +33,7 @@ struct kv_server_options {
     uint32_t node; /* 1 to KV_NODES; it hosts the replica of that number. */
     const char *directory;
     enum vsr_start_mode start_mode;
+    enum vsr_durability durability;
     struct sockaddr_in clients; /* Where this node listens for clients. */
     struct sockaddr_in peers[KV_NODES]; /* Every node's, its own included. */
 };

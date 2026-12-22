@@ -2,7 +2,8 @@
  * submit, blocked request and completion prefixes, and a client ACCEPT first
  * reaped during cancellation. Use real descriptors and engine registrations
  * and check their ownership at teardown. At startup check the client socket's
- * SO_REUSEADDR and the engine's peer address and start mode. No ring needed. */
+ * SO_REUSEADDR and the engine's peer address, start mode and durability.
+ * Check that store refusals keep their distinct diagnostics. No ring needed. */
 #define _GNU_SOURCE
 #include "config.h"
 
@@ -23,6 +24,8 @@
 enum scenario { LIVE, FATAL_ENTER, BAD_ATTACH, BAD_ENTROPY, NO_SETUP };
 static enum scenario scenario;
 static enum vsr_start_mode expected_start;
+static enum vsr_durability expected_durability;
+static enum vsr_io_store_refusal refusal;
 static int setup_error;
 static uint32_t entropy_calls;
 static int signal_fd, listener, client, late_client;
@@ -180,8 +183,8 @@ int __wrap_vsr_io_attach(struct vsr_io *io,
 {
     CHECK(io != NULL && options->path != NULL && metadata->base != NULL &&
           tail->base != NULL && group_registered);
-    CHECK(options->core.durability == VSR_REPLICATED &&
-          options->core.start_mode == expected_start);
+    CHECK(options->core.durability == expected_durability);
+    CHECK(options->core.start_mode == expected_start);
     attached = true;
     *out = scenario == BAD_ATTACH ? NULL : (void *)&replica;
     return scenario == BAD_ATTACH ? -EPERM : VSR_OK;
@@ -198,7 +201,7 @@ void __wrap_vsr_io_replica_status(const struct vsr_io_replica *r,
                                   struct vsr_io_store_status *store)
 {
     CHECK((const void *)r == &replica && out == NULL);
-    *store = (struct vsr_io_store_status){0};
+    *store = (struct vsr_io_store_status){.refused = refusal};
 }
 
 int __wrap_vsr_io_detach(struct vsr_io_replica *r)
@@ -266,7 +269,9 @@ int __wrap_vsr_io_poll(struct vsr_io *io, uint64_t now, struct vsr_io_op *ops,
     case 10:
         status = (struct vsr_status){
             .state = polls == 9 ? VSR_STATE_FAILED : VSR_STATE_STOPPED,
-            .failure.code = VSR_FAILURE_STORAGE,
+            .failure.code = refusal == VSR_IO_STORE_NOT_REFUSED
+                                ? VSR_FAILURE_STORAGE
+                                : VSR_FAILURE_IDENTITY,
         };
         ops[(*count)++] = (struct vsr_io_op){
             .kind = VSR_IO_OP_STATUS,
@@ -511,7 +516,7 @@ static void closed(int fd)
 }
 
 static void serve(enum scenario mode, enum vsr_start_mode start_mode,
-                  int expected)
+                  enum vsr_durability durability, int expected)
 {
     const struct sockaddr_in local = {
         .sin_family = AF_INET,
@@ -521,12 +526,14 @@ static void serve(enum scenario mode, enum vsr_start_mode start_mode,
         .node = 2,
         .directory = "unused",
         .start_mode = start_mode,
+        .durability = durability,
         .clients = local,
         .peers = {local, local, local},
     };
 
     scenario = mode;
     expected_start = start_mode;
+    expected_durability = durability;
     entropy_calls = 0;
     attached = false;
     signal_fd = listener = client = late_client = -1;
@@ -548,8 +555,10 @@ static void serve(enum scenario mode, enum vsr_start_mode start_mode,
     }
 }
 
-static void run_and_check(enum scenario mode, const char *message,
-                          const char *detail)
+static void run_and_check(enum scenario mode, enum vsr_start_mode start_mode,
+                          enum vsr_durability durability,
+                          enum vsr_io_store_refusal refused,
+                          const char *message, const char *detail)
 {
     int log_fds[2], status_code;
     char diagnostic[4096] = {0};
@@ -563,7 +572,8 @@ static void run_and_check(enum scenario mode, const char *message,
         CHECK(dup2(log_fds[1], STDERR_FILENO) == STDERR_FILENO);
         (void)close(log_fds[0]);
         (void)close(log_fds[1]);
-        serve(mode, VSR_START_NEW, KV_FAILED);
+        refusal = refused;
+        serve(mode, start_mode, durability, KV_FAILED);
         CHECK(mode != FATAL_ENTER); /* Must not return to userspace cleanup. */
         exit(KV_DONE);
     }
@@ -594,14 +604,35 @@ static void run_and_check(enum scenario mode, const char *message,
 int main(void)
 {
     setup_error = ENOSYS;
-    serve(NO_SETUP, VSR_START_NEW, KV_NO_RING);
+    serve(NO_SETUP, VSR_START_NEW, VSR_REPLICATED, KV_NO_RING);
     setup_error = EPERM;
-    serve(NO_SETUP, VSR_START_NEW, KV_NO_RING);
-    run_and_check(BAD_ENTROPY, "the engine's seed:", strerror(EIO));
-    serve(BAD_ATTACH, VSR_START_NEW, KV_FAILED);
-    serve(BAD_ATTACH, VSR_START_RECOVER, KV_FAILED);
-    run_and_check(FATAL_ENTER, "entering the ring:", strerror(EINVAL));
-    run_and_check(LIVE, "failed: the replica: storage", NULL);
+    serve(NO_SETUP, VSR_START_NEW, VSR_REPLICATED, KV_NO_RING);
+    run_and_check(BAD_ENTROPY, VSR_START_NEW, VSR_REPLICATED,
+                  VSR_IO_STORE_NOT_REFUSED,
+                  "the engine's seed:", strerror(EIO));
+    serve(BAD_ATTACH, VSR_START_NEW, VSR_REPLICATED, KV_FAILED);
+    serve(BAD_ATTACH, VSR_START_RECOVER, VSR_REPLICATED, KV_FAILED);
+    serve(BAD_ATTACH, VSR_START_NEW, VSR_DURABLE, KV_FAILED);
+    serve(BAD_ATTACH, VSR_START_RECOVER, VSR_DURABLE, KV_FAILED);
+    run_and_check(FATAL_ENTER, VSR_START_NEW, VSR_REPLICATED,
+                  VSR_IO_STORE_NOT_REFUSED,
+                  "entering the ring:", strerror(EINVAL));
+    run_and_check(LIVE, VSR_START_NEW, VSR_REPLICATED, VSR_IO_STORE_NOT_REFUSED,
+                  "failed: the replica: storage", NULL);
+    run_and_check(LIVE, VSR_START_NEW, VSR_DURABLE, VSR_IO_STORE_REFUSED_USED,
+                  "failed: unused isn't empty: a node ran there", NULL);
+    run_and_check(LIVE, VSR_START_RECOVER, VSR_DURABLE,
+                  VSR_IO_STORE_REFUSED_CLUSTER, "failed: the replica: identity",
+                  NULL);
+    run_and_check(
+        LIVE, VSR_START_RECOVER, VSR_REPLICATED,
+        VSR_IO_STORE_REFUSED_DURABILITY,
+        "incompatible durability mode: stored durable, requested replicated",
+        NULL);
+    run_and_check(
+        LIVE, VSR_START_RECOVER, VSR_DURABLE, VSR_IO_STORE_REFUSED_DURABILITY,
+        "incompatible durability mode: stored replicated, requested durable",
+        NULL);
     puts("kv server: startup, record ordering, and cancellation checks passed");
     return 0;
 }

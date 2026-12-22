@@ -79,15 +79,19 @@ make examples/kv
 ../../examples/kv-loopback
 ```
 
-The last line starts three servers on loopback addresses and tries them with a
-few clients. It kills and recovers one server at a time, first with a kept log
-and then without one, before stopping the group. It exits 77 where ring setup
-returns `ENOSYS` or `EPERM`.
+The last line first tries the default replicated group. It kills and recovers
+one server at a time, first with a kept log and then without one. In a separate
+durable group it records successful appends, kills and reaps all three servers
+before restarting any, checks that each reports NORMAL on its kept store, and
+reads back the appends. After a clean stop, it also checks that a replicated
+start refuses a durable store. This tests process loss, not power loss. The
+script exits 77 if all three initial ring setups return `ENOSYS` or `EPERM`.
 
 `make tests/integration/kv_server` builds an opt-in test of the server loop
-with scripted ring and engine events. It checks the peer address passed to the
-engine, `SO_REUSEADDR` on the client listener, and closing a client accepted
-during shutdown. No ring is required to run it.
+with scripted ring and engine events. It checks the peer address, start mode
+and durability passed to the engine, store refusal diagnostics, `SO_REUSEADDR`
+on the client listener, and closing a client accepted during shutdown. No ring
+is required to run it.
 
 ### Run it by hand
 
@@ -112,7 +116,11 @@ The arguments are the node's number, the directory of its log, the address where
 it listens for clients, and the addresses where the nodes reach each other: the
 same three, in the same order, on every node. For a new group, each directory
 must exist and be empty. Use `serve` only for a new group; it refuses a store
-a node has already used.
+a node has already used. For a durable group, put `--durable` immediately after
+`serve` on all three nodes; without it, the group uses replicated mode. Choose
+the mode when founding the group and keep it for every member and restart,
+even when replacing a lost store. The flag is not a way to convert a store or
+an existing group.
 
 In a fourth terminal, a client. It takes the servers' client addresses in any
 order:
@@ -138,22 +146,32 @@ the client finds it.
 
 ### Recover a server
 
-Once the old process has exited, run `kv recover` with the same arguments as
-its original `kv serve` command. The directory must exist. Keep its log if it
-survived; if the disk was lost, use an empty directory in its place. Never use
-`kv serve` again for a member of an existing group, even if its directory is
-empty.
+Run `kv recover` with the same arguments as the original `kv serve` command,
+including a leading `--durable` if the group was founded with it. The directory
+must exist. Keep its log if it survived; if the disk was lost, use an empty
+directory in its place. Never use `kv serve` again for a member of an existing
+group, even if its directory is empty. Recovering a store in the wrong mode
+exits 1 and identifies both the stored and requested modes.
 
-The example runs in `VSR_REPLICATED` mode. Both other servers must be running
-and reachable for a restarted server to recover, even if it kept its log.
-Wait for the new process to log `normal, view ...` before taking another server
-down. A client reply isn't evidence of recovery: the other two can answer on
-their own. If two servers are down or still recovering at the same time, the
-group is lost even with every log intact.
+- **Replicated (default):** a restarted member needs both peers running and
+  reachable to recover, even if it kept its log. Wait for the new process to
+  log `normal, view ...` before taking another server down. A client reply
+  isn't evidence of recovery: the other two can answer on their own. If a
+  second server crashes before the first has recovered, there are too few
+  peers to recover either of them, even with both logs intact.
+- **Durable (`--durable`):** members wait for durable storage before relying on
+  it for safety. Even if all three processes die, their intact stores can
+  recover acknowledged transactions once the group is back. A member starting
+  with an empty store still needs both peers for quorum recovery. Serving
+  requests still needs a quorum.
 
-After a SIGKILL, the old ring can still have memory locked for a moment. If the
-new process exits at startup with the `RLIMIT_MEMLOCK` diagnostic, wait and
-try `kv recover` again.
+See [Restart and persistence](../docs/protocol.md#restart-and-persistence)
+for the storage and recovery contract. Before reusing a log, the old process
+and its writes must be finished. After a SIGKILL, a reaped process or a delay
+is not proof that its ring can no longer change the log (see
+[open/reopen-after-process-exit](../docs/design/open/reopen-after-process-exit.md)).
+If the new process exits at startup with the `RLIMIT_MEMLOCK` diagnostic, wait
+and retry the same `kv recover` command.
 
 ### Transactions
 

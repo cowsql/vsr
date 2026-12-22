@@ -881,7 +881,7 @@ static bool attach(struct server *s)
     core->replica = s->options->node;
     core->seed = &seed;
     core->start_mode = s->options->start_mode;
-    core->durability = VSR_REPLICATED;
+    core->durability = s->options->durability;
     core->heartbeat_ns = 50 * MILLISECOND;
     core->view_timeout_ns = 1000 * MILLISECOND;
     core->retry_ns = 100 * MILLISECOND;
@@ -991,6 +991,13 @@ static void flush(struct server *s, const struct effects *effects)
         if (effects->store.refused == VSR_IO_STORE_REFUSED_USED) {
             kv_log("failed: %s isn't empty: a node ran there",
                    s->options->directory);
+        } else if (effects->store.refused == VSR_IO_STORE_REFUSED_DURABILITY) {
+            const bool durable = s->options->durability == VSR_DURABLE;
+
+            kv_log("failed: the log in %s: incompatible durability mode: "
+                   "stored %s, requested %s",
+                   s->options->directory, durable ? "replicated" : "durable",
+                   durable ? "durable" : "replicated");
         } else if (effects->store.error != 0) {
             kv_log("failed: the log in %s: %s", s->options->directory,
                    strerror(-effects->store.error));
