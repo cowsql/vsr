@@ -481,6 +481,9 @@ ring and from the same thread in the simulation.
 
 ## Known limits
 
+- After an abrupt process exit, the condition for safely reopening the same
+  log is not established (open/reopen-after-process-exit).
+
 - NAPI busy polling is never tested against a device queue
   (open/test-uring-napi-device).
 - Some conformance rows skip over the ring, two of them on every runner
