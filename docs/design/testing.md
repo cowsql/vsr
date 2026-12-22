@@ -234,14 +234,14 @@ of the core to a reader and checks the state it narrates.
 the processes a user would run, built with ASan and UBSan. `make check` has no
 part of it (decisions/examples-outside-make-check).
 
-- `examples/kv-loopback` starts three servers on loopback addresses, gives a few
-  clients transactions whose answers it knows, limits and syntax errors among
-  them. It also checks restart with and without a replica's log. Only an
-  explicit `kv recover` brings back an existing member; `serve` is for new
-  groups, not empty replacement disks. After killing one member and appending
-  without it, the script waits for that member's new process to report NORMAL
-  before killing another. This makes the returned member necessary to commit
-  and read the expected appends. It needs neither privileges nor Java.
+- `examples/kv-loopback` checks known answers, limits and syntax errors
+  without privileges or Java. `serve` founds a group; only `recover` restarts
+  a member, with its log or an empty disk. With replicated stores, the script
+  appends while one member is down, waits for its replacement's NORMAL, then
+  kills another so the returned member is needed to commit and read.
+  With durable stores it kills all three before any restart, recovers all
+  three on their own disks and reads back the appends. Recovering a durable
+  store in the default (replicated) mode must fail and name the mismatch.
 - `tests/jepsen/` starts each server in a network namespace of its own
   (decisions/nodes-as-namespaces), and Jepsen drives ten `kv client` processes
   (decisions/c-client-under-jepsen). Elle generates the load, transactions of
