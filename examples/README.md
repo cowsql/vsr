@@ -24,7 +24,7 @@ and finished any recovery can answer as long as they reach each other.
 | `kv.c` | the commands and their arguments |
 | `kv-app.c` | the replicated application: transactions, the map and its limits |
 | `kv-server.c` | the node: the sizes, startup, one iteration of the loop, and shutdown |
-| `kv-connections.c` | the server's client connections, on the application's ring |
+| `kv-connections.c` | TCP listener setup and the server's client connections, on the application's ring |
 | `kv-ring.c`, `kv-ring.h` | the Linux ring driver: setup, submission, waiting, reaping and teardown |
 | `kv-client.c` | the client: lines from stdin, answers to stdout |
 | `kv-wire.c` | the bytes between client and server, which are the application's own |
@@ -35,6 +35,9 @@ Start with `kv-app.c`, which knows nothing of replication, then read the loop in
 when to wait. At startup it passes the kit's registrar to the engine and
 fills `vsr_io_options.seed` using `getrandom`, retrying interruptions and
 checking that all seed bytes were read before initializing the engine.
+The server opens both the client and peer listeners with `SO_REUSEADDR` so that
+TCP connections in `TIME_WAIT` don't prevent it from restarting. It accepts peers
+on the ring and hands their sockets to the engine for the handshake.
 One iteration takes the time and completions, delivers them to
 their owners, and offers COMPLETE and STOP before client requests, even if a
 previous poll left a request untaken. It keeps untaken loans separate from
@@ -80,7 +83,9 @@ and then without one, before stopping the group. It exits 77 where ring setup
 returns `ENOSYS` or `EPERM`.
 
 `make tests/integration/kv_server` builds an opt-in test of the server loop
-with scripted ring and engine events: no ring is required to run it.
+with scripted ring and engine events. It checks rebinding the peer address
+while a connection is in `TIME_WAIT` and closing a peer accepted during
+shutdown. No ring is required to run it.
 
 ### Run it by hand
 

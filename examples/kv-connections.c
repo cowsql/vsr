@@ -14,28 +14,39 @@
 
 #define ACCEPT_RETRY_NS UINT64_C(100000000)
 
+int kv_listen_tcp(const struct sockaddr_in *address)
+{
+    int on = 1;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    if (fd < 0) {
+        return -errno;
+    }
+    /* Set this before bind on every start, so an accepted connection in
+     * TIME_WAIT won't hold the port across a restart. */
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0 ||
+        bind(fd, (const struct sockaddr *)(const void *)address,
+             sizeof(*address)) != 0 ||
+        listen(fd, SOMAXCONN) != 0) {
+        int error = errno;
+
+        (void)close(fd);
+        return -error;
+    }
+    return fd;
+}
+
 int kv_connections_open(struct kv_connections *c, uint8_t owner, uint64_t node,
                         const struct sockaddr_in *address)
 {
-    int on = 1;
-
     memset(c, 0, sizeof(*c));
     c->owner = owner;
     c->node = node;
     for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
         c->places[i].fd = -1;
     }
-    /* Nothing runs yet, so these calls may block the thread. */
-    c->listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (c->listener < 0 ||
-        setsockopt(c->listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) !=
-            0 ||
-        bind(c->listener, (const struct sockaddr *)(const void *)address,
-             sizeof(*address)) != 0 ||
-        listen(c->listener, SOMAXCONN) != 0) {
-        return -errno;
-    }
-    return 0;
+    c->listener = kv_listen_tcp(address);
+    return c->listener < 0 ? c->listener : 0;
 }
 
 /* No record is in flight, but the place still owns its fd until flush. */
