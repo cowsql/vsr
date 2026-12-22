@@ -1,7 +1,8 @@
 /* Check kv's outer loop against a scripted ring and engine events: a partial
  * submit, blocked request and completion prefixes, and a late ACCEPT first
  * reaped during cancellation. Use real descriptors and engine registrations
- * at startup, and check their ownership at teardown. No Linux ring needed. */
+ * at startup, and check their ownership at teardown. Check that the selected
+ * founding or recovery mode reaches the engine. No Linux ring needed. */
 #define _GNU_SOURCE
 #include "config.h"
 
@@ -21,6 +22,7 @@
 
 enum scenario { LIVE, FATAL_ENTER, BAD_ATTACH, BAD_ENTROPY, NO_SETUP };
 static enum scenario scenario;
+static enum vsr_start_mode expected_start;
 static int setup_error;
 static uint32_t entropy_calls;
 static int signal_fd, listener, client, late_client;
@@ -151,6 +153,8 @@ int __wrap_vsr_io_attach(struct vsr_io *io,
 {
     CHECK(io != NULL && options->path != NULL && metadata->base != NULL &&
           tail->base != NULL && group_registered);
+    CHECK(options->core.durability == VSR_REPLICATED &&
+          options->core.start_mode == expected_start);
     *out = scenario == BAD_ATTACH ? NULL : (void *)&replica;
     return scenario == BAD_ATTACH ? -EPERM : VSR_OK;
 }
@@ -478,7 +482,8 @@ static void closed(int fd)
     CHECK(fd >= 0 && fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 }
 
-static void serve(enum scenario mode, int expected)
+static void serve(enum scenario mode, enum vsr_start_mode start_mode,
+                  int expected)
 {
     const struct sockaddr_in local = {
         .sin_family = AF_INET,
@@ -487,11 +492,13 @@ static void serve(enum scenario mode, int expected)
     const struct kv_server_options options = {
         .node = 1,
         .directory = "unused",
+        .start_mode = start_mode,
         .clients = local,
         .peers = {local, local, local},
     };
 
     scenario = mode;
+    expected_start = start_mode;
     entropy_calls = 0;
     signal_fd = listener = client = late_client = -1;
     CHECK(kv_serve(&options) == expected);
@@ -521,7 +528,7 @@ static void run_and_check(enum scenario mode, const char *message,
         CHECK(dup2(log_fds[1], STDERR_FILENO) == STDERR_FILENO);
         (void)close(log_fds[0]);
         (void)close(log_fds[1]);
-        serve(mode, KV_FAILED);
+        serve(mode, VSR_START_NEW, KV_FAILED);
         CHECK(mode != FATAL_ENTER); /* Must not return to userspace cleanup. */
         exit(KV_DONE);
     }
@@ -552,11 +559,12 @@ static void run_and_check(enum scenario mode, const char *message,
 int main(void)
 {
     setup_error = ENOSYS;
-    serve(NO_SETUP, KV_NO_RING);
+    serve(NO_SETUP, VSR_START_NEW, KV_NO_RING);
     setup_error = EPERM;
-    serve(NO_SETUP, KV_NO_RING);
+    serve(NO_SETUP, VSR_START_NEW, KV_NO_RING);
     run_and_check(BAD_ENTROPY, "the engine's seed:", strerror(EIO));
-    serve(BAD_ATTACH, KV_FAILED);
+    serve(BAD_ATTACH, VSR_START_NEW, KV_FAILED);
+    serve(BAD_ATTACH, VSR_START_RECOVER, KV_FAILED);
     run_and_check(FATAL_ENTER, "entering the ring:", strerror(EINVAL));
     run_and_check(LIVE, "failed: the replica: storage", NULL);
     puts("kv server: startup, record ordering, and cancellation checks passed");

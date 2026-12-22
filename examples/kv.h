@@ -1,6 +1,8 @@
 #ifndef KV_H
 #define KV_H
 
+#include "vsr.h"
+
 #include <netinet/in.h>
 #include <stdint.h>
 
@@ -8,9 +10,9 @@
  * A replicated key-value service using vsr over its own ring. See README.md
  * for what it does and how to run it.
  *
- *   kv.c              the two commands and their arguments
+ *   kv.c              the commands and their arguments
  *   kv-app.c          the replicated application: a map from keys to lists
- *   kv-server.c       `kv serve`: the engine, the replica and their loop
+ *   kv-server.c       `kv serve` and `kv recover`: the engine and replica loop
  *   kv-connections.c  the server's client connections
  *   kv-ring.c         the server's Linux ring driver
  *   kv-client.c       `kv client`: lines from stdin, answers to stdout
@@ -30,6 +32,7 @@ enum kv_status {
 struct kv_server_options {
     uint32_t node; /* 1 to KV_NODES; it hosts the replica of that number. */
     const char *directory;
+    enum vsr_start_mode start_mode;
     struct sockaddr_in clients; /* Where this node listens for clients. */
     struct sockaddr_in peers[KV_NODES]; /* Every node's, its own included. */
 };

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Tries the key-value service over loopback: three servers, a few clients, then
-# a clean stop. See examples/README.md.
+# Tries the key-value service over loopback: three servers, a few clients,
+# recovery with and without a log, then a clean stop. See examples/README.md.
 #
 #     kv-loopback [PROGRAM]
 #
@@ -17,7 +17,6 @@ export ASAN_OPTIONS
 trap '' PIPE
 
 directory=$(mktemp -d "${TMPDIR:-/tmp}/kv-loopback.XXXXXX") || exit 1
-servers=
 running= # What was started and not yet collected with `wait`.
 
 # Runs at every exit. No other process can have the number of one that wasn't
@@ -43,11 +42,22 @@ fail() {
     exit 1
 }
 
+check_sanitizers() {
+    if grep -Eq 'Sanitizer|runtime error' "$directory"/server-*.log \
+        "$directory"/*.err; then
+        fail 'a sanitizer reported something'
+    fi
+}
+
+alive() {
+    kill -0 "$1" 2>/dev/null &&
+        ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
+}
+
 # Waits until a process ended, at most about 30 seconds, and collects its status.
 ended() {
     tries=0
-    while kill -0 "$1" 2>/dev/null &&
-        ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; do
+    while alive "$1"; do
         tries=$((tries + 1))
         if [ "$tries" -gt 300 ]; then
             fail "process $1 doesn't end"
@@ -76,13 +86,39 @@ one=$net.1:7100
 two=$net.2:7100
 three=$net.3:7100
 
+# start_server COMMAND NODE ATTEMPT: a new PID and log for every launch.
+start_server() {
+    server_log="$directory/server-$2-$3.log"
+    # A restart must not hold any client pipes open.
+    "$program" "$1" "$2" "$directory/$2" "$net.$2:7100" \
+        "$net.1:7000" "$net.2:7000" "$net.3:7000" \
+        3>&- 4<&- 5>&- 6<&- 2>"$server_log" &
+    server_pid=$!
+    running="$running $server_pid"
+}
+
+# wait_normal PID NODE LOG: only the current process's status is evidence.
+# Returns 1 if the process ended, leaving its status for the caller to collect.
+wait_normal() {
+    normal_tries=0
+    while alive "$1"; do
+        if grep -q "^kv $2: normal, view " "$3"; then
+            return 0
+        fi
+        normal_tries=$((normal_tries + 1))
+        if [ "$normal_tries" -ge 300 ]; then
+            fail "server $2 (process $1) didn't report NORMAL"
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+set -- # Current server PIDs, in node order.
 for node in 1 2 3; do
     mkdir "$directory/$node" || exit 1
-    "$program" serve "$node" "$directory/$node" "$net.$node:7100" \
-        "$net.1:7000" "$net.2:7000" "$net.3:7000" \
-        2>"$directory/server-$node.log" &
-    servers="$servers $!"
-    running="$running $!"
+    start_server serve "$node" new
+    set -- "$@" "$server_pid"
 done
 echo "servers on $net.1, $net.2 and $net.3"
 
@@ -90,22 +126,39 @@ echo "servers on $net.1, $net.2 and $net.3"
 tries=0
 until [ "$(echo 'get ready' | "$program" client "$one" "$two" "$three" \
     2>"$directory/ready.err")" = 'ok get ready' ]; do
-    for pid in $servers; do
-        if ! kill -0 "$pid" 2>/dev/null; then
-            ended "$pid"
+    for child do
+        if ! alive "$child"; then
+            ended "$child"
             status=$?
-            if [ "$status" -eq 77 ]; then
-                cat "$directory"/server-*.log >&2
-                echo 'kv-loopback: skipped, there is no ring' >&2
-                exit 77
+            if [ "$status" -ne 77 ]; then
+                fail "server $child ended with status $status"
             fi
-            fail "a server ended with status $status"
+            # Only skip if all three could not make a ring.
+            for other do
+                if [ "$other" != "$child" ]; then
+                    ended "$other"
+                    status=$?
+                    [ "$status" -eq 77 ] || fail "server $other ended with status $status"
+                fi
+            done
+            check_sanitizers
+            cat "$directory"/server-*.log >&2
+            echo 'kv-loopback: skipped, there is no ring' >&2
+            exit 77
         fi
     done
     tries=$((tries + 1))
     if [ "$tries" -ge 10 ]; then
         fail 'no transaction commits'
     fi
+done
+node=1
+for child do
+    if ! wait_normal "$child" "$node" "$directory/server-$node-new.log"; then
+        ended "$child"
+        fail "server $node ended with status $?"
+    fi
+    node=$((node + 1))
 done
 echo 'the group answers'
 
@@ -205,6 +258,75 @@ done
 expect a 'get orders' 'ok get orders 1 1 1 1 1 1'
 echo 'a client takes the addresses in any order'
 
+# ---------------------------------------------------------------------------
+# Recovery within the one-member failure budget
+# ---------------------------------------------------------------------------
+
+kill_server() {
+    if ! alive "$1" || ! kill -KILL "$1"; then
+        fail "server $1 ended before SIGKILL"
+    fi
+    ended "$1"
+    status=$?
+    [ "$status" -eq 137 ] || fail "server $1 ended with status $status, not SIGKILL"
+    # Reaping the process is not a ring drain. Give the kernel time to retire
+    # its outstanding I/O and unlock its buffers before reopening the log.
+    sleep 1
+}
+
+recover_server() {
+    attempt=1
+    registration="^kv $1: failed: (the ring|the engine's payload pool|the replica and its log's buffers):"
+    while :; do
+        start_server recover "$1" "recover-$attempt"
+        if wait_normal "$server_pid" "$1" "$server_log"; then
+            return
+        fi
+        ended "$server_pid"
+        status=$?
+        # A dead ring can still be locking memory. Retry only the startup
+        # diagnostic for that case, never a failure after successful attach.
+        if [ "$attempt" -ge 5 ] || [ "$status" -ne 1 ] ||
+            ! grep -Eq "$registration no more memory can be locked\. RLIMIT_MEMLOCK " "$server_log" ||
+            grep -q "^kv $1: started over " "$server_log"; then
+            fail "server $1 recovery attempt $attempt ended with status $status"
+        fi
+        check_sanitizers
+        echo "server $1: ring memory still locked, retrying recovery" >&2
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+}
+
+expect a 'append restarts 1' 'ok append restarts 1'
+if ! alive "$2" || ! alive "$3"; then
+    fail 'a survivor ended before the first kill'
+fi
+kill_server "$1"
+expect a 'append restarts 2' 'ok append restarts 2'
+kept_log="$directory/1/log"
+[ -s "$kept_log" ] || fail 'server 1 left no log'
+inode=$(stat -c %i "$kept_log") || fail 'cannot stat the retained log'
+recover_server 1
+set -- "$server_pid" "$2" "$3"
+[ "$(stat -c %i "$kept_log")" = "$inode" ] || fail 'server 1 replaced its log'
+echo 'server 1 recovered with its log'
+
+# Now server 1 must take part in every quorum: a reply from the two original
+# survivors would not prove it came back.
+if ! alive "$1" || ! alive "$3"; then
+    fail 'a survivor ended before the second kill'
+fi
+kill_server "$2"
+expect b 'append restarts 3' 'ok append restarts 3'
+expect a 'get restarts' 'ok get restarts 1 2 3'
+if ! rm -rf "$directory/2" || ! mkdir "$directory/2"; then
+    fail 'cannot empty server 2 directory'
+fi
+recover_server 2
+set -- "$1" "$server_pid" "$3"
+echo 'server 2 recovered without its log'
+
 exec 3>&- 5>&-
 ended "$a" || fail "client a ended with status $?"
 ended "$b" || fail "client b ended with status $?"
@@ -225,15 +347,14 @@ echo 'a client without a server gives up after 5 s and exits 1'
 # The stop
 # ---------------------------------------------------------------------------
 
-for pid in $servers; do
-    kill -TERM "$pid" || fail "server $pid ended early"
+for child do
+    if ! alive "$child" || ! kill -TERM "$child"; then
+        fail "server $child ended early"
+    fi
 done
-for pid in $servers; do
-    ended "$pid" || fail "server $pid ended with status $?"
+for child do
+    ended "$child" || fail "server $child ended with status $?"
 done
-if grep -E 'Sanitizer|runtime error' "$directory"/server-*.log \
-    "$directory"/*.err; then
-    fail 'a sanitizer reported something'
-fi
+check_sanitizers
 echo 'the servers exit 0 at SIGTERM'
 echo 'kv-loopback: all is right'

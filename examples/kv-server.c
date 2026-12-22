@@ -880,7 +880,7 @@ static bool attach(struct server *s)
     }
     core->replica = s->options->node;
     core->seed = &seed;
-    core->start_mode = VSR_START_NEW;
+    core->start_mode = s->options->start_mode;
     core->durability = VSR_REPLICATED;
     core->heartbeat_ns = 50 * MILLISECOND;
     core->view_timeout_ns = 1000 * MILLISECOND;
