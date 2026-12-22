@@ -247,20 +247,35 @@ part of it (decisions/examples-outside-make-check).
   (decisions/c-client-under-jepsen). Elle generates the load, transactions of
   appends to lists and reads of them, and checks the history for strict
   serializability. Every run needs a minimum number of successes, servers that
-  live until SIGTERM and exit 0, and logs without sanitizer reports. Without
-  faults, every transaction must succeed.
+  live until their intended signal, and logs without sanitizer reports. The
+  final process of each node must exit zero at SIGTERM. Without faults,
+  every transaction must succeed.
 - Under faults, Jepsen cuts peer traffic at the receiving server (never client
-  traffic), pauses server processes, or does both. It neither kills nor restarts
-  a server. Operations may fail or have unknown outcomes; Elle still checks the
-  whole history. After the timed phase drains, the final generator heals the
-  cuts and resumes the servers for the faults that were enabled. The checker
+  traffic), pauses servers, or kills and restarts a single process, in any
+  combination. At the signal both peers must be live and never restarted
+  or NORMAL since their last start. Refusal never waits for recovery:
+  the nemesis may need to heal a cut first. Kills rotate but may repeat
+  on a recovering member. The harness waits for exit and at least a second
+  down, alternates kept and empty disks, and retries only a transient ring
+  memory-lock refusal. Each launch keeps its exit status and log.
+- Operations may fail or have unknown outcomes; Elle still checks the whole
+  history. Kill histories also check that the other two members were eligible
+  at each signal, that no log was set aside, and that each restarted process
+  not killed again reported NORMAL before load ended. A kill-only run must
+  kill every member and restart both with and without a log. The group
+  answering is not evidence that the third member rejoined.
+- After the timed phase drains, the final generator heals cuts, resumes
+  servers and brings back any killed process, for the faults enabled. The checker
   requires each final repair's successful completion, not a timed repair or
   the invocation. Every transaction *invoked* at or after the latest final
   completion plus settling time must succeed, and a separate minimum count
   prevents an idle group from passing. Written histories and fixtures using
   the Jepsen interpreter with stand-in clients and node effects pin these
   checks independently of the live group. The [Jepsen guide](../../tests/jepsen/README.md)
-  lists the history markers and describes the live checks.
+  lists the history markers. Each kill report relates the signal, start
+  and observed NORMAL (with committed count) on the history clock: time to
+  recover by disk treatment, and gap in successes by role at the kill.
+  Overlapping faults can contribute to the same gap.
 
 ### What each layer proves
 
