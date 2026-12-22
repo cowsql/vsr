@@ -16,13 +16,17 @@ esac
 
 # Validate the entire plan before starting anything, including lines later in
 # the list. Never turn a plan line into shell code or arbitrary CLI arguments.
-while read -r faults record extra; do
+while read -r faults durability record extra; do
     case $faults in
         none | partition | pause | partition,pause | kill | partition,pause,kill) ;;
-        *) echo "invalid run line: $faults $record $extra" >&2; exit 2 ;;
+        *) echo "invalid run line: $faults $durability $record $extra" >&2; exit 2 ;;
+    esac
+    case $durability in
+        replicated | durable) ;;
+        *) echo "invalid durability mode: $durability" >&2; exit 2 ;;
     esac
     if [ -n "$extra" ]; then
-        echo "invalid run line: $faults $record $extra" >&2
+        echo "invalid run line: $faults $durability $record $extra" >&2
         exit 2
     fi
     case $record in
@@ -47,11 +51,11 @@ mkdir -p "$jepsen/store"
 batch=$(mktemp -d "$jepsen/store/ci.XXXXXX")
 
 identify() {
-    printf 'artifact=%s run=%s check=%s attempt=%s job=%s commit=%s kv-sha256=%s batch=%s trial=%s faults=%s seconds=%s mark=%s' \
+    printf 'artifact=%s run=%s check=%s attempt=%s job=%s commit=%s kv-sha256=%s batch=%s trial=%s faults=%s durability=%s seconds=%s mark=%s' \
         "${VSR_JEPSEN_ARTIFACT:-local}" "${GITHUB_RUN_ID:-unknown}" \
         "${VSR_JEPSEN_CHECK_RUN:-unknown}" "${GITHUB_RUN_ATTEMPT:-unknown}" "${GITHUB_JOB:-unknown}" \
         "${VSR_JEPSEN_COMMIT:-unknown}" "${VSR_JEPSEN_BINARY_SHA256:-unknown}" \
-        "${batch##*/}" "$i" "$faults" "$limit" "${record:-none}"
+        "${batch##*/}" "$i" "$faults" "$durability" "$limit" "${record:-none}"
 }
 
 setup_issue=
@@ -72,7 +76,8 @@ run_one() {
     set -- "$@" sh -eu -c "$inner" sh "$dir" \
         "$java" -Djava.awt.headless=true -Dclojure.compile.path=/dev/shm/classes \
         -cp "$classpath" \
-        clojure.main -m vsr.kv test --kv "$repo/build/examples/kv" --time-limit "$limit"
+        clojure.main -m vsr.kv test --kv "$repo/build/examples/kv" --time-limit "$limit" \
+        --durability "$durability"
     if [ "$faults" != none ]; then
         set -- "$@" --nemesis "$faults"
     fi
@@ -95,7 +100,7 @@ run_one() {
     # verdict in this run's own store and report its evidence before deciding.
     report_status=0
     "$java" -cp "$classpath" clojure.main "$jepsen/ci-report.clj" \
-        "$dir/store/latest" "$verdict" "$faults" >"$dir/report.log" 2>&1 || report_status=$?
+        "$dir/store/latest" "$verdict" "$faults" "$durability" >"$dir/report.log" 2>&1 || report_status=$?
     cat "$dir/report.log" || return 1
     [ "$report_status" -eq 0 ] || return 1
     if [ -z "$record" ]; then
@@ -110,7 +115,7 @@ run_one() {
     else
         result="tolerated checker status $verdict"
     fi
-    line="Run $i ($faults): $result — docs/design/open/$record.md"
+    line="Run $i ($faults $durability): $result — docs/design/open/$record.md"
     printf '%s\n' "$line"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         printf -- '- %s\n' "$line" >>"$GITHUB_STEP_SUMMARY" || return 1
@@ -143,7 +148,7 @@ if [ -n "$setup_issue" ]; then
     printf 'Cannot run Jepsen plan: %s\n' "$setup_issue" >&2
     exit 1
 fi
-while read -r faults record; do
+while read -r faults durability record; do
     i=$((i + 1))
     dir=$batch/$i
     identity=$(identify)

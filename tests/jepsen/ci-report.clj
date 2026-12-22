@@ -405,14 +405,16 @@
         (printf "%s: no attempt directories\n" path)))
     (report-log! run (str node "/server.log"))))
 
-(let [[dir status faults :as args] *command-line-args*
-      faults (if (= "none" faults) #{} (set (str/split (or faults "") #"," -1)))]
-  (when-not (and (= 3 (count args)) (contains? verdicts status)
-                 (every? #{"partition" "pause" "kill"} faults))
-    (throw (ex-info "Usage: ci-report.clj STORE/LATEST 0|1|2 FAULTS|none" {})))
+(let [[dir status plan durability :as args] *command-line-args*
+      faults (if (= "none" plan) #{} (set (str/split (or plan "") #"," -1)))]
+  (when-not (and (= 4 (count args)) (contains? verdicts status)
+                 (every? #{"partition" "pause" "kill"} faults)
+                 (#{"replicated" "durable"} durability))
+    (throw (ex-info "Usage: ci-report.clj STORE/LATEST 0|1|2 FAULTS|none replicated|durable" {})))
   (let [run (io/file dir)
         {:keys [valid? outcomes recovery kills rejoined] :as results} (check-verdict! run status)]
-    (printf "Jepsen status %s (:valid? %s)\n" status valid?)
+    (printf "Jepsen status %s (:valid? %s); faults=%s durability=%s\n"
+            status valid? plan durability)
     (println "Client outcomes:"
              (apply format ":ok=%s :fail=%s :info=%s"
                     (for [k [:ok :fail :info]

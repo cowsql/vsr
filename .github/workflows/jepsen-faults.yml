@@ -18,10 +18,18 @@ jobs:
     uses: ./.github/workflows/jepsen-job.yml
     with:
       runs: |-
-        partition
-        pause
-        partition,pause
-        kill
-        partition,pause,kill
+        partition replicated
+        pause replicated
+        partition,pause replicated
+        kill replicated
+        partition,pause,kill replicated
       time-limit: 60
       artifact-name: jepsen-faults-store
+  jepsen-durable:
+    uses: ./.github/workflows/jepsen-job.yml
+    with:
+      runs: |-
+        kill durable
+        partition,pause,kill durable
+      time-limit: 60
+      artifact-name: jepsen-faults-durable-store

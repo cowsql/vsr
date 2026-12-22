@@ -200,17 +200,19 @@ requests according to these filters:
 
 | Workflow in `.github/workflows/` | Pull request filter | Run plan | Artifact |
 | --- | --- | --- | --- |
-| `jepsen.yml` | ignores `**.md` and `docs/**` | three strict runs without faults, 30 s each | `jepsen-store` |
-| `jepsen-faults.yml` | selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml` | strict runs: `partition`, `pause`, `partition,pause`, `kill`, `partition,pause,kill`, 60 s of faults each | `jepsen-faults-store` |
+| `jepsen.yml` | ignores `**.md` and `docs/**` | three strict replicated runs without faults, 30 s each | `jepsen-store` |
+| `jepsen-faults.yml` | selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml` | strict replicated runs: `partition`, `pause`, `partition,pause`, `kill`, `partition,pause,kill`, 60 s each | `jepsen-faults-store` |
+| `jepsen-faults.yml` | same filter | strict durable runs: `kill`, `partition,pause,kill`, 60 s each | `jepsen-faults-durable-store` |
 
 A library-only pull request runs the fault-free plan; a change only to
-`tests/jepsen/README.md` runs the fault plan, and a change to a Jepsen workflow
-runs both. `main` has no rule requiring these checks; if a Jepsen check becomes
-required, move its path-filter skip into the job, as in `ci.yml`, so skipped
-pull requests don't wait for a check that never starts.
+`tests/jepsen/README.md` runs both fault plans, and a change to a Jepsen workflow
+runs all three plans. `main` has no rule requiring these checks; if a Jepsen
+check becomes required, move its path-filter skip into the job, as in `ci.yml`,
+so skipped pull requests don't wait for a check that never starts.
 
-Both Jepsen workflows call `.github/workflows/jepsen-job.yml` with their run
-list, time limit and artifact name. Each 20-minute job:
+Both Jepsen workflows call `.github/workflows/jepsen-job.yml` with a run
+list, time limit and artifact name. The two fault jobs run in parallel.
+Each 20-minute job:
 
 1. probes the namespace setup, exit statuses, connectivity and cleanup of
    `tests/jepsen/cluster`;
@@ -220,8 +222,9 @@ list, time limit and artifact name. Each 20-minute job:
 4. runs `lein test` and the CI runner's status and diagnostic fixtures;
 5. runs the plan sequentially and reports each run's counts and fault evidence.
 
-The fault plan uses the CLI defaults: a 10 s kill cycle or mean partition or
-pause interval, 15 s settling, and 10 s recovery. Settling and recovery follow
+Both fault plans use the CLI defaults for workload and fault timings: a 10 s
+kill cycle or mean partition or pause interval, 15 s settling, and 10 s
+recovery. Settling and recovery follow
 the timed phase and final cleanup (heal, resume and start, as enabled). Each
 artifact holds `jepsen-store.tar.gz` if `store/` exists, even if a run fails.
 Use the batch and trial in **Run Jepsen plan** to find
@@ -231,10 +234,12 @@ treatment, with committed counts, and longest gaps without a client `:ok`
 by role at the kill. The [Jepsen guide](../tests/jepsen/README.md#read-the-ci-fault-windows)
 explains the evidence and what those measurements don't prove.
 
-An unmarked run must pass. A fault run can be marked with an existing `docs/design/open/` record:
-the summary names the record whether the checker passes or refuses, and only
-a verified checker refusal (status 1 or 2) is tolerated. Setup, startup and
-cluster errors still fail the job.
+Each run-list entry is `FAULTS DURABILITY [OPEN-RECORD]`, with an explicit
+`replicated` or `durable` mode. An unmarked run must pass. A fault run can be
+marked with an existing `docs/design/open/` record: the summary names the
+record whether the checker passes or refuses, and only a verified checker
+refusal (status 1 or 2) is tolerated. Setup, startup and cluster errors still
+fail the job.
 
 Temper also runs `tools/docs check` at each delivery, through
 `.temper/hooks/deliver`. The other checks above run by hand.

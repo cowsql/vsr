@@ -17,8 +17,8 @@ jobs:
     uses: ./.github/workflows/jepsen-job.yml
     with:
       runs: |-
-        none
-        none
-        none
+        none replicated
+        none replicated
+        none replicated
       time-limit: 30
       artifact-name: jepsen-store

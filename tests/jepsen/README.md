@@ -416,14 +416,16 @@ Both Jepsen workflows run nightly and can be started by hand. On pull
 requests, `jepsen.yml` ignores `**.md` and `docs/**`; `jepsen-faults.yml`
 selects `examples/**`, `tests/jepsen/**` and `.github/workflows/jepsen*.yml`.
 A library-only change runs the fault-free plan; a change only to this README
-runs the fault plan, not the fault-free plan.
+runs both fault plans, not the fault-free plan.
 
 | Workflow | Runs, in order | Time limit per run | Artifact |
 | --- | --- | --- | --- |
-| `jepsen.yml` | three strict runs without `--nemesis` | 30 s of load | `jepsen-store` |
-| `jepsen-faults.yml` | strict runs: `partition`, `pause`, `partition,pause`, `kill`, `partition,pause,kill` | 60 s before cleanup; other options use defaults | `jepsen-faults-store` |
+| `jepsen.yml` | three strict replicated runs without `--nemesis` | 30 s of load | `jepsen-store` |
+| `jepsen-faults.yml` | strict replicated runs: `partition`, `pause`, `partition,pause`, `kill`, `partition,pause,kill` | 60 s before cleanup | `jepsen-faults-store` |
+| `jepsen-faults.yml` | strict durable runs: `kill`, `partition,pause,kill` | 60 s before cleanup | `jepsen-faults-durable-store` |
 
-Both workflows call `jepsen-job.yml` with the run list, time limit and artifact name. Each
+The two fault jobs run in parallel. Each job calls `jepsen-job.yml` with a run
+list, time limit and artifact name. Workload settings use the CLI defaults. Each
 20-minute job checks `cluster` (including whether it needs `sudo`, connectivity,
 exit statuses and cleanup). It logs the transport probe in **Measure TCP resume
 after heal**, prepares the ASan/UBSan build, runs `examples/kv-loopback` (a skip
@@ -431,26 +433,31 @@ fails the job), and runs `lein test` with pinned Leiningen and the `run-ci-test`
 status and diagnostic fixtures (including real checker output from written
 kill histories and attempt files). The report in the run step logs each run's
 counts, fault windows, slow or unsuccessful client operations, server log
-excerpts and, for kill runs, the recovery and availability measurements. For fault evidence, look for a view change or affected operations
-during a partition, and a client stall during a pause; a scheduled event alone
-doesn't show an effect. The job attempts to archive `store/` even on failure,
-with each invocation kept in its own directory inside the archive.
+excerpts and, for kill runs, the recovery and availability measurements. For
+fault evidence, look for a view change or affected operations during a
+partition, and a client stall during a pause; a scheduled event alone doesn't
+show an effect. The job attempts to archive `store/` even on failure, with each
+invocation kept in its own directory inside the archive.
 
-All listed runs are strict: a checker refusal fails the job. The runner also
-supports marking a fault run with an existing open record, naming the record
-in the job summary whether the checker passes or gives a verified refusal.
+All listed runs are strict: a checker refusal fails the job. The runner
+takes one `FAULTS DURABILITY [OPEN-RECORD]` entry per line and validates the
+entire list before starting a trial. Use `none` for no faults and `replicated`
+or `durable` for durability. Only a fault run can name an existing open record;
+the job summary names that record whether the checker passes or gives a
+verified refusal.
 Setup, startup and cluster errors, and missing or contradictory checker
 receipts, still fail the job.
 
 The identity line in **Run Jepsen plan** links each run to its artifact.
 Extract `jepsen-store.tar.gz` from the artifact and open `store/ci.*/TRIAL/`:
-`identity` records the commit, binary digest, batch, trial and CI IDs,
-`verdict` is the JVM exit status, and `report.log` has the same measurements as
-the CI log. `store/latest/` under that trial links to its checker results,
-history and raw server and socket logs. To report a local run (without the CI
-runner), in `tests/jepsen` use its actual Jepsen exit status (0, 1 or 2) and
-fault list, for example after a successful kill-only run:
+`identity` records the commit, binary digest, batch, trial, CI IDs, faults and
+durability mode. `verdict` is the JVM exit status, and `report.log` labels the
+measurements with the same fault plan and durability mode as the CI log.
+`store/latest/` under that trial links to its checker results, history and raw
+server and socket logs. To report a local run (without the CI runner), in
+`tests/jepsen` pass its actual Jepsen exit status (0, 1 or 2), fault list and
+durability mode, for example after a successful replicated kill-only run:
 
 ```sh
-java -cp "$(lein classpath)" clojure.main ci-report.clj store/latest 0 kill
+java -cp "$(lein classpath)" clojure.main ci-report.clj store/latest 0 kill replicated
 ```

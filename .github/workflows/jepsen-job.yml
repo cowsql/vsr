@@ -4,7 +4,10 @@ on:
   workflow_call:
     inputs:
       runs:
-        description: One run per line (none, partition, pause, partition,pause, kill or partition,pause,kill; optionally an open-record slug for a fault run)
+        description: >-
+          One FAULTS DURABILITY [OPEN-RECORD] entry per line. FAULTS is none,
+          partition, pause, partition,pause, kill or partition,pause,kill.
+          DURABILITY is replicated or durable. Only fault runs can name an open record.
         required: true
         type: string
       time-limit:
