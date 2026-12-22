@@ -2,7 +2,7 @@
 
 Covers: `src/io/link.c`, `src/io/link.h`, `src/io/tcp.h`
 Contract: `include/vsr-io.h`
-Tests: `tests/unit/link.c`, `tests/integration/engine.c`, `tests/integration/kernel_refusals.c`, `tests/integration/uring_shared.c`, `tests/regression/partition_heal.c`
+Tests: `tests/unit/link.c`, `tests/integration/engine.c`, `tests/integration/kernel_refusals.c`, `tests/integration/uring_shared.c`, `tests/integration/uring_faults.c`, `tests/regression/partition_heal.c`
 
 ## Purpose
 
@@ -169,12 +169,19 @@ of the raw descriptor on the connect slot. The takeover, its triggers, its
 failure and the listener chain are decisions/link-descriptor-takeover.
 
 Each listen address is a listener (decisions/one-accept-at-a-time): a
-chain of `SOCKET` (`DIRECT` into its own engine slot), `BIND`, `LISTEN` and
-its first single-shot `ACCEPT`, set up at the first prepare
+chain of `SOCKET` (`DIRECT` into its own engine slot), `SETSOCKOPT` on
+IPv4 and IPv6, `BIND`, `LISTEN` and its first single-shot `ACCEPT`. The
+option is `SO_REUSEADDR` at `SOL_SOCKET`, set to 1 so the listener can
+rebind while old connections are in `TIME_WAIT`, but not while another
+listener owns the address (decisions/listener-address-reuse). Setup goes
+out at the first prepare
 (decisions/executor-contract-conformance). A listener has one `ACCEPT` in
 flight, armed only at a prepare that finds a link entry free and no
 descriptor in `orphans`; a setup that finds none ends its chain at
-`LISTEN`, and the kernel's backlog holds the connections meanwhile. Its
+`LISTEN`, and the kernel's backlog holds the connections meanwhile. If
+only four records fit the Internet setup, `LISTEN` is likewise the counted
+tail and the first `ACCEPT` follows on its own slot. This keeps the minimum
+prepare capacity at five even with one place reserved for `PROVIDE`. Its
 states:
 
 ```
@@ -606,6 +613,8 @@ sockets, and checks records, completions and pool references:
   refusals of bad preambles, headers, modes and nodes, the own node
   refused in every path, adopt, revoke and address change (invariants 1,
   8).
+- The listener tests check the pre-bind reuse option, its chain flags
+  and order, the Unix omission, and whole-chain retry after refusal.
 - `test_dial_accept_sockopts` and `test_adopt_sockopts`: both Internet
   families, no RTO option on Unix or an unknown domain, nonblocking data
   progress, refused options and teardown waiting for an option's completion
@@ -670,7 +679,11 @@ in this fixture is 364 ms (40 ms dial timeout, 16 × 20 ms capped backoff,
 and 4 ms for CONNECT and the two HELLOs). `kernel_refusals` also checks the
 relink bound with the backoff already at its cap and a dial in flight.
 
-`tests/integration/uring_shared.c` adopts a real IPv6 link and verifies
+`tests/integration/uring_faults.c` makes the listening engine close a TCP
+link first, checks that a plain bind still finds the port in use, and
+relinks through a fresh listener on that address within the dial bound.
+A competing engine instead reports `EADDRINUSE` while the first is live.
+`tests/integration/uring_shared.c` adopts a real Internet link and verifies
 its cap on the engine's fixed file.
 `tests/integration/streams.c` (`test_burst`) checks a stream link's held runs and pause, and
 `tests/integration/executor_conformance.c` the `AF_UNIX` zero-copy refusal

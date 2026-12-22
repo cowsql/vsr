@@ -344,8 +344,9 @@ Events are taken in order. The first refusal stops the call with
 
 ### vsr_io_prepare
 
-`capacity` must be at least 5: the listener chain, which never spans
-batches, and the `PROVIDE` record. A smaller one, or `now_ns` at or above
+`capacity` must be at least 5: four records to set up an Internet
+listener through `LISTEN`, plus `PROVIDE`. If a first `ACCEPT` would not
+fit that setup, it follows a successful `LISTEN` in another prepare. A smaller one, or `now_ns` at or above
 `VSR_NO_DEADLINE`, is `EINVAL`. In order:
 
 1. `vsr_io_engine_advance(now)`, as the poll does.

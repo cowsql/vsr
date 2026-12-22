@@ -4,7 +4,8 @@ Governs: `src/io/link.c`, `src/io/link.h`, `tests/unit/link.c`, `tests/integrati
 
 A listener's failures are classified (decisions/errno-classes):
 
-- **During setup**: the chain `SOCKET`, `BIND`, `LISTEN` and its first
+- **During setup**: the chain `SOCKET`, `SETSOCKOPT` on Internet sockets
+  (decisions/listener-address-reuse), `BIND`, `LISTEN` and its first
   `ACCEPT`, or no engine file slot for the socket, which counts as
   `-ENFILE`. Only the chain's last record completes on success, so a
   failure can't say which record failed. A shortage or an environment
@@ -28,7 +29,9 @@ The `ACCEPT` is single-shot. A listener has one in flight, which delivers
 one connection, and arms the next only at a prepare that finds a link
 entry free and no accepted descriptor waiting in `orphans` for its `CLOSE`.
 A setup that finds no free entry ends its chain at `LISTEN`, without
-`SKIP_SUCCESS`, and the `ACCEPT` follows at a later prepare. Meanwhile the
+`SKIP_SUCCESS`, and the `ACCEPT` follows at a later prepare. The same
+rule applies if only four records fit an Internet setup, so even a
+minimum batch has room to provide buffers and finish binding the listener. Meanwhile the
 kernel's backlog holds the connections. Each `ACCEPT` takes a `LISTEN` slot
 of its own.
 
