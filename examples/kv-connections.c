@@ -14,7 +14,7 @@
 
 #define ACCEPT_RETRY_NS UINT64_C(100000000)
 
-int kv_listen_tcp(const struct sockaddr_in *address)
+static int listen_clients(const struct sockaddr_in *address)
 {
     int on = 1;
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -45,7 +45,7 @@ int kv_connections_open(struct kv_connections *c, uint8_t owner, uint64_t node,
     for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
         c->places[i].fd = -1;
     }
-    c->listener = kv_listen_tcp(address);
+    c->listener = listen_clients(address);
     return c->listener < 0 ? c->listener : 0;
 }
 

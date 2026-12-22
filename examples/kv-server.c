@@ -39,7 +39,7 @@
 #define MIB (1024 * KIB)
 
 /* The owner tags of the ring's records. */
-enum owner { OWNER_ENGINE = 1, OWNER_CONNECTIONS, OWNER_SIGNAL, OWNER_PEERS };
+enum owner { OWNER_ENGINE = 1, OWNER_CONNECTIONS, OWNER_SIGNAL };
 
 /* Identical on every node. A cluster's ID tells its messages and its logs from
  * those of another one; a service with more than one cluster would draw it. */
@@ -83,9 +83,9 @@ static const struct vsr_id cluster = {UINT64_C(0x6578616d706c6573),
     ((LINKS + STREAMS * STREAM_WINDOW + 4 + 1) + (LINKS + STREAMS + 4) +       \
      (INPUT_LEASES + EVENTS))
 
-/* The slots of the engine's files: its listener, the links, the stream's file,
- * and the store's: the log, its directory and up to six clients files. */
-#define FILE_SLOTS (LINKS + STREAMS + 8)
+/* Engine file slots: one peer listener, one per link, one file per stream,
+ * and eight for the store (the log, its directory and up to six clients files). */
+#define FILE_SLOTS (1u + LINKS + STREAMS + 8u)
 
 /* Every transaction is an entry of the log, and no checkpoint ever empties it.
  * An entry counts as 20 KiB of it, by "The smallest log" of vsr-io.h, until it
@@ -152,11 +152,6 @@ struct server {
     struct signalfd_siginfo signal;
     bool signal_armed;
 
-    int peer_listener;
-    int refused_peer; /* An accepted fd to close outside the iteration. */
-    bool peer_accepting;
-    uint64_t peer_accept_at;
-
     /* The stop, in order: each is set once. */
     bool stopping; /* STOP is to be submitted, or was. */
     bool stop_queued;
@@ -214,7 +209,6 @@ enum app_failure {
 struct effects {
     bool signal_seen;
     uint32_t signal_number;
-    int peer_accept_error;
     bool status_changed;
     struct vsr_status status;
     struct vsr_io_store_status store;
@@ -494,37 +488,6 @@ static bool take_request(struct server *s, struct vsr_io_event *event)
  * One iteration: all the inputs and outputs are records. No system calls.
  * ---------------------------------------------------------------------- */
 
-static int complete_peer_accept(struct server *s, int result, uint64_t now_ns,
-                                struct effects *effects)
-{
-    if (!s->peer_accepting) {
-        return VSR_EINVAL;
-    }
-    s->peer_accepting = false;
-    if (s->stopping) {
-        if (result >= 0) {
-            s->refused_peer = result;
-        }
-        return VSR_OK;
-    }
-    if (result >= 0) {
-        int rc =
-            vsr_io_adopt(s->io, result, VSR_IO_NO_NODE, VSR_IO_ADOPT_HANDSHAKE);
-        if (rc == VSR_OK) {
-            return VSR_OK; /* The engine took ownership. */
-        }
-        s->refused_peer = result;
-        if (rc != VSR_ELIMIT) {
-            return rc;
-        }
-    } else {
-        effects->peer_accept_error = -result;
-    }
-    /* Failed ACCEPT, or all engine link slots are busy. Back off. */
-    s->peer_accept_at = now_ns + 100 * MILLISECOND;
-    return VSR_OK;
-}
-
 static int dispatch(struct server *s, uint64_t now_ns,
                     const struct vsr_io_cqe *cqe, struct effects *effects)
 {
@@ -541,9 +504,6 @@ static int dispatch(struct server *s, uint64_t now_ns,
     if (owner == OWNER_CONNECTIONS) {
         kv_connections_complete(&s->connections, cqe, now_ns);
         return VSR_OK;
-    }
-    if (owner == OWNER_PEERS) {
-        return complete_peer_accept(s, cqe->result, now_ns, effects);
     }
     if (cqe->user_data != VSR_IO_USER_DATA(OWNER_SIGNAL, 0) ||
         !s->signal_armed) {
@@ -613,22 +573,6 @@ static void prepare_app(struct server *s, uint64_t now_ns,
             .user_data = VSR_IO_USER_DATA(OWNER_SIGNAL, 0),
         };
         s->signal_armed = true;
-    }
-    if (!s->peer_accepting) {
-        if (now_ns < s->peer_accept_at) {
-            if (s->peer_accept_at < *deadline) {
-                *deadline = s->peer_accept_at;
-            }
-        } else if (*count == IO_BATCH) {
-            *deadline = now_ns;
-        } else {
-            sqes[(*count)++] = (struct vsr_io_sqe){
-                .opcode = VSR_IO_SQE_ACCEPT,
-                .fd = s->peer_listener,
-                .user_data = VSR_IO_USER_DATA(OWNER_PEERS, 0),
-            };
-            s->peer_accepting = true;
-        }
     }
     app_deadline =
         kv_connections_prepare(&s->connections, now_ns, sqes, IO_BATCH, count);
@@ -858,12 +802,16 @@ static bool seed_engine(struct vsr_io_options *options)
 
 static bool open_engine(struct server *s)
 {
+    struct vsr_io_address listener =
+        peer_address(&s->options->peers[s->options->node - 1]);
     struct vsr_io_options options;
     struct vsr_io_layout layout;
 
     memset(&options, 0, sizeof(options));
     options.registrar = kv_ring_registrar(s->ring);
     options.node = s->options->node;
+    options.listen = &listener; /* Copied by vsr_io_init. */
+    options.listen_count = 1;
     options.handshake = VSR_IO_HANDSHAKE_TRUSTED;
     options.limits.replicas = 1;
     options.limits.nodes = KV_NODES - 1;
@@ -1003,13 +951,6 @@ static int start(struct server *s)
                                        &s->options->clients))) {
         return KV_FAILED;
     }
-    /* Own the peer listener so we can set SO_REUSEADDR before bind. The
-     * engine still handles the handshake and owns each adopted link. */
-    s->peer_listener = kv_listen_tcp(&s->options->peers[s->options->node - 1]);
-    if (s->peer_listener < 0) {
-        (void)system_ok("the peers' address", s->peer_listener);
-        return KV_FAILED;
-    }
     return open_engine(s) && attach(s) ? KV_DONE : KV_FAILED;
 }
 
@@ -1068,13 +1009,6 @@ static void flush(struct server *s, const struct effects *effects)
     }
     if (effects->stopping) {
         kv_log("stopping");
-    }
-    if (effects->peer_accept_error != 0) {
-        kv_log("can't accept a peer: %s", strerror(effects->peer_accept_error));
-    }
-    if (s->refused_peer >= 0) {
-        (void)close(s->refused_peer);
-        s->refused_peer = -1;
     }
     kv_connections_flush(&s->connections);
 }
@@ -1228,7 +1162,7 @@ static void run(struct server *s)
 
 static bool app_pending(const struct server *s)
 {
-    if (s->signal_armed || s->connections.accepting || s->peer_accepting) {
+    if (s->signal_armed || s->connections.accepting) {
         return true;
     }
     for (uint32_t i = 0; i < KV_CONNECTIONS; ++i) {
@@ -1302,8 +1236,6 @@ int kv_serve(const struct kv_server_options *options)
     }
     s->options = options;
     s->signal_fd = -1;
-    s->peer_listener = -1;
-    s->refused_peer = -1;
     s->connections.listener = -1;
     s->exit_status = start(s);
     if (s->exit_status == KV_DONE) {
@@ -1323,9 +1255,6 @@ int kv_serve(const struct kv_server_options *options)
     }
     kv_ring_close(s->ring);
     kv_connections_close(&s->connections);
-    if (s->peer_listener >= 0) {
-        (void)close(s->peer_listener);
-    }
     if (s->signal_fd >= 0) {
         (void)close(s->signal_fd);
     }
