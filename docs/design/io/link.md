@@ -682,10 +682,16 @@ in this fixture is 364 ms (40 ms dial timeout, 16 × 20 ms capped backoff,
 and 4 ms for CONNECT and the two HELLOs). `kernel_refusals` also checks the
 relink bound with the backoff already at its cap and a dial in flight.
 
-`tests/integration/uring_faults.c` makes the listening engine close a TCP
-link first, checks that a plain bind still finds the port in use, and
-relinks through a fresh listener on that address within the dial bound.
-A competing engine instead reports `EADDRINUSE` while the first is live.
+`tests/integration/uring_faults.c` checks real loopback TCP listeners.
+`test_tcp_listener_restart` establishes a link dialed only by the peer,
+closes from the listening side and checks that the peer sees EOF. Once
+both old engines and rings are closed, a plain bind still gets
+`EADDRINUSE`. On the same address the replacement listener binds on its
+first attempt, and both endpoints relink within the dial bound plus a
+loopback and driver allowance, with no listener setup retry.
+`test_tcp_listener_exclusion` leaves the first listener live and checks
+that a second engine on the same address reports positive `EADDRINUSE`
+in `waiting` without a fatal failure.
 `tests/integration/uring_shared.c` adopts a real Internet link and verifies
 its cap on the engine's fixed file.
 `tests/integration/streams.c` (`test_burst`) checks a stream link's held runs and pause, and
