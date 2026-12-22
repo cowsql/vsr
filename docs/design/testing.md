@@ -426,8 +426,8 @@ Flags `32` and `128` together are not in the table. Seeds 1 to 40 at profile 160
   client bookkeeping alone; no harness in `tests/lib/` drives it. The Jepsen
   layer's clients are processes built on it.
 - **Examples** ([examples/README.md](../../examples/README.md)). The Jepsen
-  layer knows the service by its command lines, the text of a transaction and
-  its exit statuses alone.
+  layer drives the service by its CLI and reads transaction replies, server
+  status reports, logs and exit statuses.
 - **Walkthroughs.** The walkthroughs link the in-memory host and plug
   `tests/lib/kv_application.c` into it through `struct mem_application`.
 - **Build.** `Makefile.am` lists each layer's programs, the harness
