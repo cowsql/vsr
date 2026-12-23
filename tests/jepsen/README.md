@@ -178,7 +178,7 @@ stream for `--settle + --recovery` seconds. Their successful completions are:
 | Final repair | Result |
 | --- | --- |
 | `:final-stop-partition` | `:network-healed` |
-| `:final-resume` | a map covering every node with `:resumed`, or `:down` only for a deliberately killed server that the final start brings back |
+| `:final-resume` | a map covering every node with `:resumed`, except `:down` for each deliberately killed server still down and repaired by final start |
 | `:final-start` | `:all-started` in the result map, with the node, attempt and disk treatment of each repair launch, or an empty list if none was needed |
 
 `:final-start` checks that all expected processes run; it does not wait for
@@ -196,8 +196,26 @@ All applicable parts must accept the run:
 | `:outcomes` | at least `--min-ok` transactions are `:ok` over the entire run; without faults, none are `:fail` or `:info` |
 | `:servers` | each node's final process exits 0 at SIGTERM; a killed attempt has wait status 137 matching its delivered kill, and any failed launch is a documented retry, not a final attempt. An unexplained exit or a server or client sanitizer report fails the check |
 | `:recovery` (fault runs only) | every enabled fault has a successful final repair in the history; every transaction invoked at or after the latest such completion plus `--settle` completes `:ok`, and at least `--min-recovery-ok` do so |
-| `:kills` (kill runs only) | kill and restart results match per-attempt evidence; both peers qualify at each confirmed signal, and no log or client record file was set aside. A standalone `kill` run must kill each node and launch both restart kinds. Refusals don't count |
+| `:kills` (kill runs only) | kill and restart results match their per-attempt evidence and operation intervals; repairs match the down nodes; the mode's crash, wipe and restart rules below hold; no log or client record file was set aside |
 | `:rejoined` (kill runs only) | each successful restart not killed again has its own observed NORMAL strictly before the last client event |
+
+The kill check differs by durability mode:
+
+- In replicated mode both peers must qualify at each confirmed signal. Only
+  one server may be down, and group kills are not supported.
+- In durable mode a signal does not need live or NORMAL peers. At a wipe,
+  both peers must be live and observed NORMAL on their current attempts. The
+  checker uses the decision time on the first attempt, even if it is a retry.
+  A whole-group kill needs one operation confirming exit 137 for all three
+  targets before any replacement launch. Each of those replacements is kept.
+- In both modes an empty start that reaches NORMAL must first log `recovering`
+  on that same attempt. A kept durable start must not log `recovering` when
+  the previous process logged NORMAL. If the previous start never reached
+  NORMAL, a kept start may still owe recovery.
+- A standalone `kill` run must exercise both restart kinds and kill every
+  member: individually in replicated mode, with at least one confirmed
+  whole-group episode in durable mode. Refusals and partial groups do not
+  cover a whole-group episode. The mixed plan has no coverage threshold.
 
 Recovery uses invocation time: an earlier transaction completing after the
 cutoff doesn't count toward this check. A missing completion for a selected
@@ -206,11 +224,10 @@ replica is reachable, running or caught up. Two can answer while the third is
 absent. In kill runs, the `:rejoined` check uses the process's own observed
 status, not the group's replies. A checker refusal after cleanup does not by
 itself identify whether the fault is in the setup, the transport or the
-service. A passing run covers its own history under a three-member
-`VSR_REPLICATED` group. It doesn't prove a recovery time bound, progress
-during every fault, simultaneous crashes, or disk faults beyond losing one
-member's data. The mixed plan need not cover each kill target or both disk
-kinds, and neither plan guarantees kill observations for both roles.
+service. A passing run covers its own history under a three-member group in
+its configured mode. It doesn't prove a recovery time bound, progress during
+every fault, power-loss durability, or disk faults beyond losing one member's
+data. Neither plan guarantees kill observations for both roles.
 
 ## What a run leaves
 
@@ -218,7 +235,7 @@ kinds, and neither plan guarantees kill observations for both roles.
 
 | File | Holds |
 | --- | --- |
-| `results.edn` | the verdict by checker part, the client outcome counts, and (in kill runs) `:kills :events` for signal-to-launch joins and `:rejoined` for the load end and missing NORMAL observations |
+| `results.edn` | the verdict by checker part and the client outcome counts. In kill runs, `:kills` includes `:durability`, signal-to-launch `:events` and `:whole-groups` (vectors of `[node id]` keys into the events); `:rejoined` records the load end and missing NORMAL observations |
 | `history.txt`, `history.edn` | operation starts and completions; EDN has timestamps in nanoseconds relative to the run |
 | `jepsen.log` | what the run printed |
 | `elle/` | the anomalies that Elle found, if any |
